@@ -1,0 +1,63 @@
+# Lab Drift Runner
+
+基于 Azure Microsoft Foundry GPT-6 和 Computer Use 的 Python 实验自动化项目。目标是：按实验名称运行，按右侧操作文档在左侧远程虚拟机中操作，并生成可追溯的测试报告。
+
+**当前状态：已实现可直接从终端启动的 Python CLI、真实 Windows 浏览器驱动、Foundry Computer Use 循环、离线演示及可选 Azure 网关。没有创建 Azure 资源。**
+
+## 直接从命令行运行
+
+在 Windows PowerShell 中，进入项目目录后：
+
+```powershell
+python -m pip install -e .
+lab --help
+lab windows
+lab demo
+```
+
+也可以不安装依赖直接启动离线演示：`.\lab.cmd demo` 或 `python lab.py demo`。真实 Foundry 模式需要安装项目依赖，并使用 Azure CLI 用户登录或 Azure 主机的 Managed Identity。
+
+真实实验：只传 URL 即可。浏览器会打开或激活实验页面；模型读取右侧操作文档，按需点击 `Next` 翻页，并在左侧远程虚拟机执行。无需另传提示词或文档文件。
+
+```powershell
+lab run --url "https://你的实验链接"
+lab run "https://你的实验链接"
+lab doctor
+```
+
+如需额外提示词或本地文档，可选传 `--prompt`、`--doc ".\my-lab.md"` 或 `--doc-text "..."`。`lab windows` 列出当前可见浏览器窗口；`--window "标题的一部分"` 可选，不是网页 DOM。只传 URL 时，程序会打开/激活实验页面，并选择前台浏览器；如果无法唯一识别，会明确提示指定窗口。默认运行会真正执行模型建议的动作；加 `--read-only` 可只截图和等待，或 `--confirm-each` 逐项确认。模型返回的安全检查始终需要人工批准。可选 `--save-screenshots` 才保存原图，默认只保存脱敏报告；默认遮住顶部 110 像素以隐藏地址栏，若浏览器缩放不同可使用 `--redact-top 140` 调整。
+
+运行时会输出当前轮次；如果某个按键或动作暂时不被驱动支持，程序会把错误和最新截图回传给模型，让它重新规划，而不是直接结束。认证、权限、网络等不可恢复错误会明确停止。
+
+## Foundry 认证
+
+默认模型与部署均为 `gpt-6.1-terra`。默认使用你提供的 Responses 端点：`https://ais-wenjun.cognitiveservices.azure.com/openai/responses?api-version=2025-04-01-preview`。可用 `--endpoint`、`--model`（或 `--deployment`）覆盖。`--agent` 仅可配合现有 Foundry 项目端点使用已存在的 Agent，不会自动创建。使用 OpenAI 原生 Responses API 与 `computer` 工具；不使用 Playwright、浏览器 DOM 或虚拟机内 DOM。
+
+- 本地 Windows 默认使用当前 Azure CLI 登录身份（`az login`），不要求本机是 Azure VM，也不要求你手动提供密钥。运行 `lab doctor` 检查；若没有登录，先运行 `az login`，再重试。
+- Azure 主机自动使用 Managed Identity；也可用 `--auth managed-identity` 强制选择。需要显式本地用户身份时使用 `--auth cli`。不使用 API Key、客户端密钥或服务主体密钥。
+- 可选：在 Azure 上运行 `lab gateway --host 0.0.0.0 --port 8765`，网关固定使用 Managed Identity。网关设置 `LAB_GATEWAY_TOKEN`，本机使用同名环境变量及 `--gateway https://你的网关`；这个短期桥接凭据不用于 Foundry 授权。生产应使用 HTTPS 与受控网络。
+- 用户分配身份可设置 `AZURE_CLIENT_ID`；系统分配身份不设置。运行身份需要相应的 Foundry 权限；网关与本地桥接的认证是不同边界。
+- `lab demo` 不调用 Foundry：打开自带的本地双栏页面，用真实 Windows 鼠标点击按钮，并核验绿色成功标记。它是可在没有 Azure 身份时运行的演示，不冒充真实模型运行。
+
+报告保存在 `runs/`，可用 `lab report` 查看最近一次；状态为 `passed`、`failed`、`blocked` 或 `cancelled`。真实模式要求模型返回 `LAB_RESULT` 及可见证据，不能只说“完成”。`lab capture --window "标题" --output capture.png` 可只截图。命名实验保存在被 Git 忽略的 `labs.local.json`，其中的实验链接若含令牌不要提交。没有实际的实验链接或运行身份时，不会声称已操作用户实验。
+
+## 文档入口
+
+| 文档 | 内容 |
+|---|---|
+| [开发计划](docs/development-plan.md) | 运行方式、技术栈、实施顺序、里程碑、验收与风险 |
+| [架构设计](docs/architecture.md) | 本地浏览器、远程 VM、Foundry、Managed Identity、状态和协议 |
+| [Skills 目录](docs/skills.md) | 六个 Skills、输入输出、加载方式、安全边界 |
+| [需求记录](.azure/requirements.json) | 需求与已确认的约束 |
+
+## 已确认的约束
+
+- 实验页面可在当前 Windows 桌面稳定截图；远程 VM 可接受外层鼠标键盘事件。
+- 目标 Foundry 部署支持 Computer Use；具体部署名、项目端点和身份配置在实施前确认。
+- **本地使用 Azure CLI 用户身份，Azure 主机使用 Managed Identity**；不使用 API Key、客户端密钥或服务主体密钥。
+- 不使用 Playwright；不读取、注入或依赖远程 VM 内的 DOM。外层浏览器与远程 VM 是两层不同的边界。
+- MVP 优先复用已打开的浏览器；支持实验名称和可选 URL。
+
+## 运行形态
+
+本地 Windows 可直接使用 Azure CLI 登录身份；Azure 主机可使用 Managed Identity。可选网关也使用 Managed Identity，Windows 端不保存 Foundry 令牌。三种形态共用同一份实验配置、Skills 和驱动接口，详见[架构设计](docs/architecture.md)。

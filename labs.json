@@ -1,0 +1,7 @@
+{
+  "demo": {
+    "title": "Lab Drift Demo",
+    "prompt": "在左侧点击开始实验，等待成功标记出现。右侧是操作文档。",
+    "description": "本地离线演示；不会连接 Foundry。"
+  }
+}

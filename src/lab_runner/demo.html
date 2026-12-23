@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Lab Drift Demo</title>
+<style>
+body{margin:0;font:20px system-ui;background:#111827;color:#f3f4f6}
+main{display:grid;grid-template-columns:1fr 1fr;min-height:100vh}
+section{padding:52px}
+section+section{background:#f8fafc;color:#111827}
+h1{margin:0 0 20px;font-size:34px}
+p{line-height:1.6}
+button{background:#ff0066;color:white;border:0;border-radius:10px;padding:20px 36px;font-size:23px;cursor:pointer}
+input{display:block;background:#00bfff;color:#111;border:0;border-radius:8px;padding:14px;font-size:20px;margin:0 0 20px;width:220px}
+#success{display:none;margin-top:35px;background:#00b86b;color:white;padding:20px;width:240px;border-radius:10px}
+</style>
+</head>
+<body>
+<main>
+<section><h1>远程 VM 演示</h1><p>这是本地示例页面，不连接真实实验或 Foundry。</p><input id="lab-input" aria-label="实验名称" placeholder="输入 demo"><button id="start">开始实验</button><div id="success">成功：实验已完成</div></section>
+<section><h1>操作文档</h1><p>1. 在左侧输入 demo。</p><p>2. 点击左侧的“开始实验”。</p><p>3. 等待绿色成功标记出现。</p><p>本演示使用真实 Windows 鼠标和键盘输入，不使用 Playwright 或 DOM。</p></section>
+</main>
+<script>
+document.getElementById('start').addEventListener('click',()=>{
+ const success=document.getElementById('success');
+ success.style.display='none';
+ if(document.getElementById('lab-input').value === 'demo') setTimeout(()=>success.style.display='block',200);
+});
+</script>
+</body>
+</html>
