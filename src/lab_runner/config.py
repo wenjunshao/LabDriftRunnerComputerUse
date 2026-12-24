@@ -5,7 +5,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
-DEFAULT_ENDPOINT = "https://oai-labrunner-prod-wus3.openai.azure.com/openai/v1/responses"
+DEFAULT_ENDPOINT = "https://aif-labrunner-prod-wus3.cognitiveservices.azure.com/openai/v1/responses"
 DEFAULT_MODEL = "gpt-6.1-terra"
 DEFAULT_PROMPT = (
     "按照当前实验页面右侧的操作文档，从当前步骤开始，逐步操作左侧远程虚拟机。"

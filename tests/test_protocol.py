@@ -31,10 +31,10 @@ class ProtocolTests(unittest.TestCase):
         self.assertNotIn("instructions", followup)
 
     def test_azure_openai_v1_endpoint_and_deployment(self):
-        self.assertEqual(Config().endpoint, "https://oai-labrunner-prod-wus3.openai.azure.com/openai/v1/responses")
+        self.assertEqual(Config().endpoint, "https://aif-labrunner-prod-wus3.cognitiveservices.azure.com/openai/v1/responses")
         self.assertEqual(Config().model, "gpt-6.1-terra")
         base, query = endpoint_options(DEFAULT_ENDPOINT)
-        self.assertEqual(base, "https://oai-labrunner-prod-wus3.openai.azure.com/openai/v1/")
+        self.assertEqual(base, "https://aif-labrunner-prod-wus3.cognitiveservices.azure.com/openai/v1/")
         self.assertEqual(query, {})
 
     def test_url_only_command_and_default_prompt(self):

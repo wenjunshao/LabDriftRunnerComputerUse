@@ -31,7 +31,7 @@ lab doctor
 
 ## Foundry 认证
 
-默认模型与部署均为 `gpt-6.1-terra`。默认使用 Azure OpenAI Responses v1 端点：`https://oai-labrunner-prod-wus3.openai.azure.com/openai/v1/responses`。可用 `--endpoint`、`--model`（或 `--deployment`）覆盖。`--agent` 仅可配合现有 Foundry 项目端点使用已存在的 Agent，不会自动创建。使用 OpenAI 原生 Responses API 与 `computer` 工具；不使用 Playwright、浏览器 DOM 或虚拟机内 DOM。
+默认模型与部署均为 `gpt-6.1-terra`。默认使用 Azure AI Foundry Responses v1 端点：`https://aif-labrunner-prod-wus3.cognitiveservices.azure.com/openai/v1/responses`。可用 `--endpoint`、`--model`（或 `--deployment`）覆盖。`--agent` 仅可配合现有 Foundry 项目端点使用已存在的 Agent，不会自动创建。使用 OpenAI 原生 Responses API 与 `computer` 工具；不使用 Playwright、浏览器 DOM 或虚拟机内 DOM。
 
 - 本地 Windows 默认使用当前 Azure CLI 登录身份（`az login`），不要求本机是 Azure VM，也不要求你手动提供密钥。运行 `lab doctor` 检查；若没有登录，先运行 `az login`，再重试。
 - Azure 主机自动使用 Managed Identity；也可用 `--auth managed-identity` 强制选择。需要显式本地用户身份时使用 `--auth cli`。不使用 API Key、客户端密钥或服务主体密钥。
