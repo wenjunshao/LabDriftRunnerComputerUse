@@ -1,8 +1,11 @@
 import base64
+import json
 import os
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from lab_runner.cli import parser
@@ -11,7 +14,12 @@ from lab_runner.documents import read
 from lab_runner.foundry import FoundryClient, FoundryError, _credential, endpoint_options, request_payload, response_parts
 from lab_runner.runner import actions_for, final_status, run, select_window, validate
 from lab_runner.skills import load
-from lab_runner.windows import Screen, Window, png
+from lab_runner.windows import Screen, Window, WindowsDriver, png
+
+
+def screenshot_call(response_id):
+    return {"id": response_id, "status": "in_progress", "output": [
+        {"type": "computer_call", "call_id": f"call-{response_id}", "actions": [{"type": "screenshot"}]}]}
 
 
 class ProtocolTests(unittest.TestCase):
@@ -112,6 +120,16 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(key_codes(["ARROWDOWN"]), [(40, 0, 0)])
         self.assertEqual(key_codes(["-"]), [(189, 0, 0)])
 
+    def test_wait_duration_is_capped_at_twenty_seconds(self):
+        driver = WindowsDriver.__new__(WindowsDriver)
+        driver.user = SimpleNamespace(GetForegroundWindow=lambda: self.window.hwnd)
+        with patch("lab_runner.windows.time.sleep") as sleep:
+            for action, expected in (({"type": "wait"}, 1), ({"type": "wait", "duration": 15}, 15),
+                                     ({"type": "wait", "duration": 20}, 20), ({"type": "wait", "duration": 30}, 20)):
+                with self.subTest(action=action):
+                    driver.action(self.window, action, self.screen)
+                    sleep.assert_called_with(expected)
+
     def test_recoverable_key_error_is_sent_back_to_model(self):
         class Driver:
             def __init__(self, screen):
@@ -147,8 +165,9 @@ class ProtocolTests(unittest.TestCase):
     def test_final_status_requires_visible_evidence(self):
         self.assertEqual(final_status({}, "LAB_RESULT: PASSED：看到绿色成功标记"), "passed")
         self.assertEqual(final_status({}, "LAB_RESULT: BLOCKED：页面加载中"), "blocked")
-        self.assertEqual(final_status({}, "已完成"), "blocked")
-        self.assertEqual(final_status({}, "LAB_RESULT: PASSED"), "blocked")
+        self.assertIsNone(final_status({}, "已完成"))
+        self.assertIsNone(final_status({}, "LAB_RESULT: PASSED"))
+        self.assertEqual(final_status({"status": "failed"}, ""), "blocked")
 
     def test_document_text_and_missing_file(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -171,6 +190,64 @@ class ProtocolTests(unittest.TestCase):
         text = load()
         for name in ("lab-doc-reader", "visual-navigator", "vm-operator", "checkpoint-verifier", "safe-execution", "recovery-reporter"):
             self.assertIn(name, text)
+
+    def test_lab_steps_do_not_trigger_keyword_approval(self):
+        class Driver:
+            def __init__(self, screen):
+                self.screen = screen
+                self.actions = []
+            def select(self, title):
+                return self.screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                return self.screen
+            def action(self, window, action, screen):
+                self.actions.append(action)
+
+        driver = Driver(self.screen)
+        action = {"type": "type", "text": "https://example.test/confirm"}
+        responses = [
+            {"id": "response-1", "status": "in_progress", "output": [
+                {"type": "computer_call", "call_id": "call-1", "actions": [action]}]},
+            {"id": "response-2", "status": "completed", "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": "LAB_RESULT: PASSED：实验完成"}]}]},
+        ]
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.runner.approve") as approve, patch("lab_runner.runner.time.sleep"):
+            client.return_value.request.side_effect = responses
+            status, _ = run(Config(), driver, "继续实验", "访问实验网站")
+            self.assertEqual(status, "passed")
+            self.assertEqual(driver.actions, [action])
+            approve.assert_not_called()
+            instructions = client.return_value.request.call_args_list[0].args[0]["instructions"]
+            self.assertIn("用户已授权执行实验文档要求的操作", instructions)
+            self.assertNotIn("外部访问及其他配置的高风险动作，必须获得明确批准", instructions)
+
+    def test_platform_safety_check_still_requires_approval(self):
+        class Driver:
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                return self_screen
+            def action(self, window, action, screen):
+                self_test.fail("安全检查被拒绝后不得执行动作")
+
+        self_screen = self.screen
+        self_test = self
+        response = {"id": "response-1", "status": "in_progress", "output": [
+            {"type": "computer_call", "call_id": "call-1", "actions": [{"type": "click", "x": 2, "y": 2}],
+             "pending_safety_checks": [{"code": "check", "message": "需要确认"}]}]}
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.runner.approve", return_value=False) as approve:
+            client.return_value.request.return_value = response
+            status, _ = run(Config(), Driver(), "继续实验", "实验文档")
+            self.assertEqual(status, "blocked")
+            approve.assert_called_once()
 
     def test_response_output(self):
         calls, text = response_parts({"output": [{"type": "computer_call", "call_id": "x"},
@@ -213,9 +290,412 @@ class ProtocolTests(unittest.TestCase):
             self.assertTrue(initial[1]["image_url"].startswith("data:image/png;base64,"))
             followup = second.args[0]
             self.assertEqual(followup["previous_response_id"], "response-1")
+            self.assertIn("实验没有轮次上限", followup["instructions"])
             self.assertEqual(followup["input"][0]["call_id"], "call-1")
             self.assertEqual(followup["input"][0]["output"]["type"], "computer_screenshot")
             self.assertTrue(path.exists())
+
+    def test_long_experiment_continues_until_explicit_result(self):
+        class Driver:
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                return self_screen
+            def action(self, window, action, screen):
+                pass
+
+        self_screen = self.screen
+        responses = [
+            {"id": f"response-{i}", "status": "in_progress", "output": [
+                {"type": "computer_call", "call_id": f"call-{i}", "actions": [{"type": "wait"}]}]}
+            for i in range(65)
+        ]
+        summary = {"completed_steps": ["步骤一"], "current_step": "步骤二",
+                   "current_state": "正在执行", "next_step": "继续步骤二"}
+        responses.insert(39, {"id": "checkpoint", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": json.dumps(summary, ensure_ascii=False)}]}]})
+        responses.extend([
+            {"id": "response-progress", "status": "completed", "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": "正在检查下一步骤"}]}]},
+            screenshot_call("response-screenshot"),
+            {"id": "response-final", "status": "completed", "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": "LAB_RESULT: PASSED：全部步骤的结果已显示"}]}]},
+        ])
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.runner.log"):
+            client.return_value.request.side_effect = responses
+            status, _ = run(Config(), Driver(), "继续", "实验文档")
+            self.assertEqual(status, "passed")
+            self.assertEqual(client.return_value.request.call_count, 69)
+            followup = client.return_value.request.call_args_list[-2].args[0]
+            self.assertEqual(followup["previous_response_id"], "response-progress")
+            self.assertIn("实验没有轮次上限", followup["instructions"])
+            self.assertEqual([item["type"] for item in followup["input"][0]["content"]], ["input_text"])
+            screenshot_output = client.return_value.request.call_args.args[0]
+            self.assertEqual(screenshot_output["previous_response_id"], "response-screenshot")
+            self.assertEqual(screenshot_output["input"][0]["output"]["type"], "computer_screenshot")
+
+    def test_long_experiment_rotates_context_with_progress_and_latest_screenshot(self):
+        class Driver:
+            def __init__(self):
+                self.captures = 0
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                self.captures += 1
+                return replace(self_screen, png=f"image-{self.captures}".encode())
+            def action(self, window, action, screen):
+                pass
+
+        self_screen = self.screen
+        driver = Driver()
+        state = {"images": 0, "max_images": 0, "calls": 0, "summaries": 0, "starts": []}
+
+        def request(payload):
+            if "previous_response_id" not in payload:
+                state["images"] = 1
+                state["starts"].append(payload)
+                self.assertEqual(len(payload["input"][0]["content"]), 2)
+                self.assertEqual(payload["input"][0]["content"][1]["type"], "input_image")
+                encoded = base64.b64encode(f"image-{driver.captures}".encode()).decode()
+                self.assertEqual(payload["input"][0]["content"][1]["image_url"], f"data:image/png;base64,{encoded}")
+            else:
+                state["images"] += sum(item.get("type") == "computer_call_output" for item in payload["input"])
+            state["max_images"] = max(state["max_images"], state["images"])
+            if state["images"] > 50:
+                raise RuntimeError("服务端图片数量超限")
+            if payload.get("tool_choice") == "none":
+                state["summaries"] += 1
+                summary = {"completed_steps": [f"已完成-{i}" for i in range(1, state["summaries"] + 1)],
+                           "current_step": "当前步骤", "current_state": "当前画面状态",
+                           "next_step": "下一步骤"}
+                return {"id": f"summary-{state['summaries']}", "status": "completed", "output": [
+                    {"type": "message", "content": [{"type": "output_text", "text": json.dumps(summary, ensure_ascii=False)}]}]}
+            if state["calls"] == 85:
+                return {"id": "final", "status": "completed", "output": [
+                    {"type": "message", "content": [{"type": "output_text", "text": "LAB_RESULT: PASSED：实验完成"}]}]}
+            state["calls"] += 1
+            return screenshot_call(f"response-{state['calls']}")
+
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.runner.log"):
+            client.return_value.request.side_effect = request
+            status, _ = run(Config(), driver, "任务目标", "文档步骤")
+            self.assertEqual(status, "passed")
+            self.assertEqual(state["summaries"], 2)
+            self.assertEqual(state["max_images"], 40)
+            self.assertEqual(len(state["starts"]), state["summaries"] + 1)
+            for index, start in enumerate(state["starts"][1:], 1):
+                text = start["input"][0]["content"][0]["text"]
+                self.assertIn("任务目标", text)
+                self.assertIn("文档步骤", text)
+                for completed in range(1, index + 1):
+                    self.assertIn(f"已完成-{completed}", text)
+                self.assertIn("当前画面状态", text)
+                self.assertIn("下一步骤", text)
+            checkpoint_payload = next(call.args[0] for call in client.return_value.request.call_args_list
+                                      if call.args[0].get("tool_choice") == "none")
+            import httpx2
+            from openai import OpenAI
+            sent = []
+            def handler(request):
+                sent.append(json.loads(request.content))
+                return httpx2.Response(200, json={"id": "checkpoint", "object": "response",
+                                                  "status": "completed", "output": []})
+            with httpx2.Client(transport=httpx2.MockTransport(handler)) as transport:
+                with OpenAI(api_key="fake-test-token", base_url="https://example.test/openai/v1/",
+                            http_client=transport) as sdk:
+                    sdk.responses.create(**checkpoint_payload)
+            self.assertEqual(sent[0]["tool_choice"], "none")
+            self.assertIn("previous_response_id", sent[0])
+            self.assertEqual(sent[0]["input"][0]["type"], "computer_call_output")
+
+    def test_invalid_checkpoint_stops_without_starting_new_session(self):
+        class Driver:
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                return self_screen
+            def action(self, window, action, screen):
+                pass
+
+        self_screen = self.screen
+        bad_summary = {"id": "summary", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "{}"}]}]}
+        responses = [screenshot_call("one"), screenshot_call("two"), bad_summary]
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.runner.CHECKPOINT_IMAGE_THRESHOLD", 3, create=True):
+            client.return_value.request.side_effect = responses
+            status, path = run(Config(), Driver(), "继续", "文档")
+            self.assertEqual(status, "failed")
+            self.assertEqual(client.return_value.request.call_count, 3)
+            self.assertIn("进度摘要", json.loads(path.read_text(encoding="utf-8"))["output"])
+
+    def test_checkpoint_retains_step_retry_count(self):
+        class Driver:
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                return self_screen
+            def action(self, window, action, screen):
+                pass
+
+        self_screen = self.screen
+        failure = {"id": "failure", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text",
+                "text": "LAB_STEP_ID: signin-1\nLAB_RESULT: FAILED：步骤失败"}]}]}
+        summary = {"completed_steps": [], "current_step": "signin-1",
+                   "current_state": "步骤失败，正在重试", "next_step": "检查错误"}
+        checkpoint = {"id": "checkpoint", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": json.dumps(summary, ensure_ascii=False)}]}]}
+        passed = {"id": "passed", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "LAB_RESULT: PASSED：实验完成"}]}]}
+        responses = [failure, screenshot_call("one"), screenshot_call("two"),
+                     checkpoint, failure, screenshot_call("three"), passed]
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.runner.CHECKPOINT_IMAGE_THRESHOLD", 3):
+            client.return_value.request.side_effect = responses
+            status, _ = run(Config(), Driver(), "继续", "文档")
+            self.assertEqual(status, "passed")
+            restart = client.return_value.request.call_args_list[4].args[0]
+            self.assertNotIn("previous_response_id", restart)
+            self.assertIn('"signin-1": 1', restart["input"][0]["content"][0]["text"])
+            retry = client.return_value.request.call_args_list[5].args[0]
+            self.assertIn("2/3", retry["input"][0]["content"][0]["text"])
+
+    def test_checkpoint_rejects_unexpected_tool_calls(self):
+        class Driver:
+            def __init__(self):
+                self.actions = []
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                return self_screen
+            def action(self, window, action, screen):
+                self.actions.append(action)
+
+        self_screen = self.screen
+        driver = Driver()
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.runner.CHECKPOINT_IMAGE_THRESHOLD", 2):
+            client.return_value.request.side_effect = [screenshot_call("one"), screenshot_call("unexpected")]
+            status, path = run(Config(), driver, "继续", "文档")
+            self.assertEqual(status, "failed")
+            self.assertEqual(len(driver.actions), 1)
+            self.assertIn("进度摘要", json.loads(path.read_text(encoding="utf-8"))["output"])
+
+    def test_oversized_call_batch_stops_before_executing_actions(self):
+        class Driver:
+            def __init__(self):
+                self.actions = []
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                return self_screen
+            def action(self, window, action, screen):
+                self.actions.append(action)
+
+        self_screen = self.screen
+        driver = Driver()
+        response = {"id": "batch", "status": "in_progress", "output": [
+            {"type": "computer_call", "call_id": f"call-{i}", "actions": [{"type": "wait"}]}
+            for i in range(50)]}
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            client.return_value.request.return_value = response
+            status, path = run(Config(), driver, "继续", "文档")
+            self.assertEqual(status, "failed")
+            self.assertEqual(driver.actions, [])
+            self.assertIn("图片上限", json.loads(path.read_text(encoding="utf-8"))["output"])
+
+    def test_explicit_blocked_result_stops_experiment(self):
+        class Driver:
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                return self_screen
+
+        self_screen = self.screen
+        response = {"id": "response", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "LAB_RESULT: BLOCKED：实验页面无法连接"}]}]}
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            client.return_value.request.side_effect = [
+                response, screenshot_call("screenshot-1"), response, screenshot_call("screenshot-2"),
+                response, screenshot_call("screenshot-3"), response,
+            ]
+            status, _ = run(Config(), Driver(), "继续", "实验文档")
+            self.assertEqual(status, "blocked")
+            self.assertEqual(client.return_value.request.call_count, 7)
+
+    def test_failed_step_is_retried_three_times_with_current_screenshot(self):
+        class Driver:
+            def __init__(self):
+                self.captures = 0
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                self.captures += 1
+                return replace(self_screen, png=f"image-{self.captures}".encode())
+
+        self_screen = self.screen
+        driver = Driver()
+        response = {"id": "response-1", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text",
+                "text": "LAB_STEP_ID: signin-1\nLAB_RESULT: FAILED：密码错误"}]}]}
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            client.return_value.request.side_effect = [
+                response, screenshot_call("screenshot-1"), response, screenshot_call("screenshot-2"),
+                response, screenshot_call("screenshot-3"), response,
+            ]
+            status, path = run(Config(), driver, "继续", "实验文档")
+            self.assertEqual(status, "failed")
+            self.assertEqual(client.return_value.request.call_count, 7)
+            self.assertEqual(driver.captures, 4)
+            for attempt, call in enumerate(client.return_value.request.call_args_list[1::2], 1):
+                content = call.args[0]["input"][0]["content"]
+                self.assertIn(f"{attempt}/3", content[0]["text"])
+                self.assertEqual([item["type"] for item in content], ["input_text"])
+            for attempt, call in enumerate(client.return_value.request.call_args_list[2::2], 1):
+                result = call.args[0]["input"][0]
+                self.assertEqual(result["call_id"], f"call-screenshot-{attempt}")
+                self.assertEqual(result["output"]["type"], "computer_screenshot")
+                encoded = base64.b64encode(f"image-{attempt + 1}".encode()).decode()
+                self.assertEqual(result["output"]["image_url"], f"data:image/png;base64,{encoded}")
+            result = json.loads(path.read_text(encoding="utf-8"))
+            self.assertIn("3 次", result["output"])
+            self.assertIn("可能", result["output"])
+
+    def test_retry_budget_is_independent_for_distinct_steps(self):
+        class Driver:
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                return self_screen
+
+        self_screen = self.screen
+        def result(step_id):
+            return {"id": f"response-{step_id}", "status": "completed", "output": [
+                {"type": "message", "content": [{"type": "output_text",
+                    "text": f"LAB_STEP_ID: {step_id}\nLAB_RESULT: FAILED：步骤失败"}]}]}
+
+        passed = {"id": "response-final", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "LAB_RESULT: PASSED：实验完成"}]}]}
+        responses = [result("step-1"), screenshot_call("s1"), result("step-1"), screenshot_call("s2"),
+                     result("step-1"), screenshot_call("s3"), result("step-2"), screenshot_call("s4"),
+                     result("step-2"), screenshot_call("s5"), passed]
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            client.return_value.request.side_effect = responses
+            status, _ = run(Config(), Driver(), "继续", "实验文档")
+            self.assertEqual(status, "passed")
+            self.assertEqual(client.return_value.request.call_count, 11)
+            second_step = client.return_value.request.call_args_list[7].args[0]["input"][0]["content"][0]["text"]
+            self.assertIn("1/3", second_step)
+
+    def test_intermediate_action_does_not_reset_retry_budget(self):
+        class Driver:
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                return self_screen
+            def action(self, window, action, screen):
+                pass
+
+        self_screen = self.screen
+        failure = {"id": "failure", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text",
+                "text": "LAB_STEP_ID: signin-1\nLAB_RESULT: FAILED：密码错误"}]}]}
+        action = {"id": "action", "status": "in_progress", "output": [
+            {"type": "computer_call", "call_id": "call-1", "actions": [{"type": "wait"}]}]}
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            client.return_value.request.side_effect = [
+                failure, screenshot_call("s1"), action, failure, screenshot_call("s2"),
+                action, failure, screenshot_call("s3"), action, failure,
+            ]
+            status, _ = run(Config(), Driver(), "继续", "实验文档")
+            self.assertEqual(status, "failed")
+            self.assertEqual(client.return_value.request.call_count, 10)
+
+    def test_screenshot_refresh_does_not_execute_unexpected_actions(self):
+        class Driver:
+            def __init__(self):
+                self.actions = []
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                return self_screen
+            def action(self, window, action, screen):
+                self.actions.append(action)
+
+        self_screen = self.screen
+        driver = Driver()
+        responses = [
+            {"id": "progress", "status": "completed", "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": "正在检查"}]}]},
+            {"id": "unexpected", "status": "in_progress", "output": [
+                {"type": "computer_call", "call_id": "call-1", "actions": [{"type": "click", "x": 2, "y": 2}]}]},
+            {"id": "done", "status": "completed", "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": "LAB_RESULT: PASSED：实验完成"}]}]},
+        ]
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            client.return_value.request.side_effect = responses
+            status, _ = run(Config(), driver, "继续", "实验文档")
+            self.assertEqual(status, "passed")
+            self.assertEqual(driver.actions, [])
+            followup = client.return_value.request.call_args.args[0]["input"]
+            self.assertEqual(followup[0]["output"]["type"], "computer_screenshot")
+            self.assertIn("未执行", followup[1]["content"][0]["text"])
+
+    def test_screenshot_refresh_requires_a_computer_call(self):
+        class Driver:
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                return self_screen
+
+        self_screen = self.screen
+        response = {"id": "response", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "正在检查"}]}]}
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            client.return_value.request.return_value = response
+            status, path = run(Config(), Driver(), "继续", "实验文档")
+            self.assertEqual(status, "blocked")
+            self.assertEqual(client.return_value.request.call_count, 2)
+            self.assertIn("未调用截图工具", json.loads(path.read_text(encoding="utf-8"))["output"])
 
 
 if __name__ == "__main__":

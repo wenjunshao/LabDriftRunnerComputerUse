@@ -204,7 +204,7 @@ class WindowsDriver:
         kind = action.get("type")
         if kind in {"screenshot", "wait"}:
             if kind == "wait":
-                time.sleep(min(float(action.get("duration", 1)), 10))
+                time.sleep(min(float(action.get("duration", 1)), 20))
             return
         if kind == "type":
             self.type_text(action.get("text", ""))

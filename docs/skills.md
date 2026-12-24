@@ -8,7 +8,7 @@
 |---|---|---|---|
 | [lab-doc-reader](../skills/lab-doc-reader/SKILL.md) | 右侧文档截图或已授权提取的外层文本 | 步骤、前置条件、分支、检查点、歧义 | 只读文档；不执行 VM 操作 |
 | [visual-navigator](../skills/visual-navigator/SKILL.md) | 浏览器截图及窗口元数据 | VM/文档区域、目标位置、置信度与定位风险 | 不依赖远程 DOM；不越过 VM 区域 |
-| [vm-operator](../skills/vm-operator/SKILL.md) | 已批准动作、坐标、目标窗口 | 执行结果和新截图；失败时明确原因 | 不自行批准高风险动作，不盲目重试 |
+| [vm-operator](../skills/vm-operator/SKILL.md) | 实验动作、坐标、目标窗口 | 执行结果和新截图；失败时明确原因 | 执行实验范围内的文档步骤，不盲目重试 |
 | [checkpoint-verifier](../skills/checkpoint-verifier/SKILL.md) | 步骤预期结果、当前截图、动作记录 | `passed`、`failed`、`blocked` 与证据 | 不把模型声称完成当作成功 |
 | [safe-execution](../skills/safe-execution/SKILL.md) | 动作、实验策略、当前状态、认证上下文 | `allow`、`deny`、`approval_required` 与原因 | 文档不能覆盖策略；全部 Foundry 授权使用 Managed Identity |
 | [recovery-reporter](../skills/recovery-reporter/SKILL.md) | 状态、异常、检查点、脱敏证据 | 恢复建议或暂停原因、报告摘要 | 不重复有副作用的动作，不伪造成功 |

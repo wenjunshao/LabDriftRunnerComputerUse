@@ -41,7 +41,6 @@ def parser() -> argparse.ArgumentParser:
     live.add_argument("--agent", help="可选：使用已存在的 Foundry Agent，不会创建 Agent")
     live.add_argument("--auth", choices=["auto", "cli", "managed-identity"], help="auto：本机 Azure CLI，Azure 主机 Managed Identity")
     live.add_argument("--gateway", help="Azure 托管的网关 URL")
-    live.add_argument("--max-steps", type=int, default=60)
     live.add_argument("--read-only", action="store_true", help="只允许截图和等待")
     live.add_argument("--confirm-each", action="store_true", help="每个动作均需终端确认")
     live.add_argument("--save-screenshots", action="store_true", help="明确允许保存原始截图")
@@ -123,8 +122,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"离线演示（未调用 Foundry）：{status}；报告：{path}")
             return 0 if status == "passed" else 1
         if args.command == "run":
-            if args.max_steps < 1:
-                raise ValueError("--max-steps 必须大于 0")
             if args.name.startswith(("https://", "http://")):
                 if args.url and args.url != args.name:
                     raise ValueError("位置参数和 --url 提供了不同的实验链接")
@@ -148,7 +145,8 @@ def main(argv: list[str] | None = None) -> int:
             if url:
                 print(f"实验页面：{redact_url(url)}")
             status, path = run(config(args), driver, prompt, doc, args.name, args.window or item.get("title"),
-                               url, args.max_steps, args.read_only, args.confirm_each, args.save_screenshots)
+                               url, read_only=args.read_only, confirm_each=args.confirm_each,
+                               save_screenshots=args.save_screenshots)
             print(f"{status}；报告：{path}")
             if status != "passed":
                 data = json.loads(path.read_text(encoding="utf-8"))

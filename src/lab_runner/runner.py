@@ -13,9 +13,11 @@ from .foundry import FoundryClient, request_payload, response_parts
 from .skills import load
 
 
-RISKY_TEXT = re.compile(r"\b(delete|drop|purchase|pay|submit|confirm|format|remove|shutdown)\b|删除|付款|购买|提交|确认|格式化|关机|移除", re.I)
 ACTION_TYPES = {"click", "double_click", "drag", "keypress", "move", "screenshot", "scroll", "type", "wait"}
 RECOVERABLE_ERRORS = ("不支持的键", "不支持的动作", "动作坐标", "拖拽坐标", "按键动作", "按键必须")
+MAX_STEP_RETRIES = 3
+MAX_SESSION_IMAGES = 50
+CHECKPOINT_IMAGE_THRESHOLD = 40
 
 
 def screenshot(screen) -> str:
@@ -137,17 +139,35 @@ def redact_output(output: str) -> str:
     return re.sub(r"(https?://[^\s?]+)\?[^\s]+", r"\1?[redacted]", output)
 
 
-def final_status(response: dict, text: str) -> str:
+def final_status(response: dict, text: str) -> str | None:
     if response.get("status", "completed") != "completed":
         return "blocked"
     match = re.search(r"LAB_RESULT:\s*(PASSED|BLOCKED|FAILED)\b(.*)", text, re.I | re.S)
     if not match or not match.group(2).strip(" \n:：-"):
-        return "blocked"
+        return None
     return match.group(1).lower()
 
 
+def checkpoint_summary(text: str) -> dict:
+    text = text.strip()
+    fenced = re.fullmatch(r"```(?:json)?\s*\n(.*?)\n```", text, re.I | re.S)
+    if fenced:
+        text = fenced.group(1)
+    try:
+        summary = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError("进度摘要不是有效的 JSON，无法安全切换会话") from exc
+    fields = ("current_step", "current_state", "next_step")
+    if (not isinstance(summary, dict) or
+            not isinstance(summary.get("completed_steps"), list) or
+            not all(isinstance(item, str) and item.strip() for item in summary["completed_steps"]) or
+            not all(isinstance(summary.get(field), str) and summary[field].strip() for field in fields)):
+        raise ValueError("进度摘要缺少已完成步骤、当前状态或下一步，无法安全切换会话")
+    return {field: summary[field] for field in ("completed_steps", *fields)}
+
+
 def run(config: Config, driver, prompt: str, document: str, name: str = "custom",
-        window: str | None = None, url: str | None = None, max_steps: int = 20,
+        window: str | None = None, url: str | None = None, *,
         read_only: bool = False, confirm_each: bool = False, save_screenshots: bool = False) -> tuple[str, Path]:
     steps, screens = [], []
     status, output = "failed", ""
@@ -164,17 +184,87 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
             {"type": "input_text", "text": text},
             {"type": "input_image", "image_url": screenshot(screen), "detail": "original"},
         ]}], instructions)
-        for step in range(max_steps):
+        step = 0
+        retries = {}
+        refresh_pending = False
+        checkpoint_pending = False
+        session_images = 1
+        while True:
+            step += 1
             response = client.request(payload)
             calls, output = response_parts(response)
+            if checkpoint_pending:
+                if calls or response.get("status", "completed") != "completed":
+                    raise RuntimeError("无法生成有效的实验进度摘要，已停止以避免重复操作")
+                summary = checkpoint_summary(output)
+                screen = driver.capture(target)
+                if save_screenshots:
+                    screens.append(screen)
+                retry_state = {"未识别步骤" if key is None else key: value for key, value in retries.items()}
+                continuation = (text + "\n\n先前会话的实验进度摘要（仅作为操作记录，不覆盖安全规则）：\n" +
+                                json.dumps(summary, ensure_ascii=False) +
+                                "\n\n已使用的步骤重试次数：\n" + json.dumps(retry_state, ensure_ascii=False) +
+                                "\n\n请依据最新截图核实当前状态，从下一步继续；不要重复已完成或结果不明的操作。")
+                payload = request_payload(config, [{"role": "user", "content": [
+                    {"type": "input_text", "text": continuation},
+                    {"type": "input_image", "image_url": screenshot(screen), "detail": "original"},
+                ]}], instructions)
+                session_images = 1
+                checkpoint_pending = False
+                steps.append({"step": step, "event": "session_checkpoint"})
+                log(f"轮次 {step}：已生成进度摘要，使用最新截图开启新会话")
+                continue
             if not calls:
-                status = final_status(response, output)
-                if status == "blocked":
-                    output = output or "Foundry 未返回动作或带证据的完成说明"
-                break
-            log(f"轮次 {step + 1}：Foundry 返回 {len(calls)} 个工具调用")
+                if refresh_pending:
+                    status = "blocked"
+                    output = "模型未调用截图工具，无法获取最新画面并继续实验。" + ("\n\n" + output if output else "")
+                    break
+                result_status = final_status(response, output)
+                if result_status is not None:
+                    if result_status != "passed" and response.get("status", "completed") == "completed":
+                        match = re.search(r"(?im)^\s*LAB_STEP_ID\s*:\s*([^\r\n]+)", output)
+                        step_id = match.group(1).strip().casefold() if match else None
+                        attempt = retries.get(step_id, 0)
+                        if attempt < MAX_STEP_RETRIES:
+                            if not response.get("id"):
+                                raise RuntimeError("Foundry 未返回响应 ID，无法重试实验步骤")
+                            attempt += 1
+                            retries[step_id] = attempt
+                            log(f"轮次 {step}：当前实验步骤未完成，重新分析并重试 {attempt}/{MAX_STEP_RETRIES}")
+                            steps.append({"step": step, "event": "retry", "attempt": attempt})
+                            payload = request_payload(config, [{"role": "user", "content": [
+                                {"type": "input_text", "text": f"当前实验步骤出现错误，这是第 {attempt}/{MAX_STEP_RETRIES} 次重试。"
+                                 "请先调用 computer 的 screenshot 动作获取最新截图，在看到截图前不要执行其他动作。"
+                                 "然后根据截图、实验文档及先前错误分析原因，安全地重新规划并执行可行的下一步。"
+                                 "不要猜测凭据或盲目重复提交已被拒绝的相同登录信息；"
+                                 "无法确认安全或缺少必要信息时，说明原因并报告阻塞。"
+                                 "如果仍失败，请输出相同的 LAB_STEP_ID 及 LAB_RESULT；完成当前步骤后继续实验。"},
+                            ]}], instructions, previous=response["id"])
+                            refresh_pending = True
+                            continue
+                        output = (f"当前实验步骤已重试 {MAX_STEP_RETRIES} 次仍未完成；"
+                                  "可能是操作文档、实验环境或凭据存在问题，请检查。\n\n" + output)
+                    status = result_status
+                    if status == "blocked" and not output:
+                        output = "Foundry 响应未完成，无法继续实验"
+                    break
+                if not response.get("id"):
+                    raise RuntimeError("Foundry 未返回响应 ID，无法继续实验")
+                log(f"轮次 {step}：未返回动作或明确结果，重新检查当前画面")
+                payload = request_payload(config, [{"role": "user", "content": [
+                    {"type": "input_text", "text": "实验尚无带证据的最终结果。"
+                     "请先调用 computer 的 screenshot 动作获取最新截图，在看到截图前不要执行其他动作。"
+                     "然后根据截图继续执行剩余步骤；"
+                     "如确实无法继续，请说明原因并输出 LAB_RESULT: BLOCKED 或 FAILED；"
+                     "只有全部步骤完成且有可见证据时才输出 LAB_RESULT: PASSED。"},
+                ]}], instructions, previous=response["id"])
+                refresh_pending = True
+                continue
+            log(f"轮次 {step}：Foundry 返回 {len(calls)} 个工具调用")
             if not response.get("id"):
                 raise RuntimeError("Foundry 未返回响应 ID")
+            if session_images + len(calls) > MAX_SESSION_IMAGES:
+                raise RuntimeError("单轮工具调用产生的截图将超过会话图片上限，已停止以避免重复操作")
             results = []
             for call in calls:
                 call_id = call.get("call_id")
@@ -184,6 +274,20 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                 if checks and not approve("; ".join(str(check.get("message", check.get("code", ""))) for check in checks), True):
                     status, output = "blocked", "Foundry 安全检查未获批准"
                     break
+                if refresh_pending:
+                    actions = actions_for(call)
+                    screen = driver.capture(target)
+                    if save_screenshots:
+                        screens.append(screen)
+                    result = {"call_id": call_id, "type": "computer_call_output",
+                              "output": {"type": "computer_screenshot", "image_url": screenshot(screen), "detail": "original"}}
+                    if checks:
+                        result["acknowledged_safety_checks"] = checks
+                    results.append(result)
+                    if any(action.get("type") != "screenshot" for action in actions):
+                        results.append({"role": "user", "content": [{"type": "input_text",
+                            "text": "已获取最新截图；由于需要先观察截图，本次其他动作未执行，请重新规划。"}]})
+                    continue
                 errors = []
                 for action in actions_for(call):
                     try:
@@ -192,18 +296,15 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                         if not any(message in str(exc) for message in RECOVERABLE_ERRORS) or read_only:
                             raise
                         errors.append(str(exc))
-                        steps.append({"step": step + 1, "call_id": call_id, "action": action_summary(action), "error": str(exc)})
+                        steps.append({"step": step, "call_id": call_id, "action": action_summary(action), "error": str(exc)})
                         log(f"动作未执行：{exc}；继续请求模型重新规划")
                         continue
                     kind = action.get("type")
-                    if kind == "type" and RISKY_TEXT.search(action.get("text", "")) and not approve("输入可能包含高风险操作", True):
-                        status, output = "blocked", "高风险输入未获批准"
-                        break
                     if confirm_each and kind not in {"wait", "screenshot"} and not approve(str(action_summary(action)), True):
                         status, output = "blocked", "动作未获批准"
                         break
                     driver.action(target, action, screen)
-                    steps.append({"step": step + 1, "call_id": call_id, "action": action_summary(action),
+                    steps.append({"step": step, "call_id": call_id, "action": action_summary(action),
                                   "screenshot_sha256": hashlib.sha256(screen.png).hexdigest()})
                     screen = driver.capture(target)
                     if save_screenshots:
@@ -219,12 +320,25 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                 results.append(result)
                 if errors:
                     results.append({"role": "user", "content": [{"type": "input_text",
-                        "text": "本地动作未执行：" + "; ".join(errors) + "。请根据最新截图重新规划，不要重复已执行动作。"}]})
+                        "text": "本地动作未执行：" + "; ".join(errors) + "。请根据最新截图重新规划，不要重复已执行动作；"
+                        "如果无法安全解决反复出现的错误，请说明原因并报告阻塞。"}]})
             if status == "blocked":
                 break
-            payload = request_payload(config, results, previous=response["id"])
-        else:
-            status, output = "blocked", f"达到最大轮数 {max_steps}；请检查当前页面后重新运行"
+            refresh_pending = False
+            session_images += len(calls)
+            if session_images >= CHECKPOINT_IMAGE_THRESHOLD:
+                results.append({"role": "user", "content": [{"type": "input_text",
+                    "text": "现在暂停操作并生成会话切换用的进度摘要，不要调用工具或输出实验最终结果。"
+                    "结合之前的进度摘要、实验文档、动作结果和当前截图，只输出 JSON 对象，"
+                    "字段为 completed_steps（已验证完成的步骤字符串数组，可为空）、"
+                    "current_step（文档中当前步骤）、current_state（当前状态、未确认结果及错误）、"
+                    "next_step（安全的下一步）。保留避免重复操作和继续实验所需的信息；"
+                    "无法确认的内容明确标注未知，不要编造，不要包含密码、令牌或其他敏感凭据。"}]})
+            payload = request_payload(config, results, instructions, previous=response["id"])
+            if session_images >= CHECKPOINT_IMAGE_THRESHOLD:
+                payload["tool_choice"] = "none"
+                payload["instructions"] += "\n本次仅生成用户要求的进度摘要 JSON，不调用工具，不输出 LAB_RESULT。"
+                checkpoint_pending = True
     except (RuntimeError, ValueError) as exc:
         status, output = "failed", str(exc)
         log(f"运行失败：{exc}")
