@@ -30,12 +30,12 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(followup["previous_response_id"], "response-id")
         self.assertNotIn("instructions", followup)
 
-    def test_exact_user_endpoint_and_deployment(self):
-        self.assertEqual(Config().endpoint, "https://ais-wenjun.cognitiveservices.azure.com/openai/responses?api-version=2025-04-01-preview")
+    def test_azure_openai_v1_endpoint_and_deployment(self):
+        self.assertEqual(Config().endpoint, "https://oai-labrunner-prod-wus3.openai.azure.com/openai/v1/responses")
         self.assertEqual(Config().model, "gpt-6.1-terra")
         base, query = endpoint_options(DEFAULT_ENDPOINT)
-        self.assertEqual(base, "https://ais-wenjun.cognitiveservices.azure.com/openai/")
-        self.assertEqual(query, {"api-version": "2025-04-01-preview"})
+        self.assertEqual(base, "https://oai-labrunner-prod-wus3.openai.azure.com/openai/v1/")
+        self.assertEqual(query, {})
 
     def test_url_only_command_and_default_prompt(self):
         args = parser().parse_args(["run", "https://example.test/lab?token=private"])

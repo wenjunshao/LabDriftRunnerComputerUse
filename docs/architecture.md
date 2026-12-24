@@ -12,7 +12,7 @@
 
 默认采用 **Python 本地 CLI + Windows 浏览器桥接 + Foundry 视觉决策**。不把当前 Copilot/VS Code 的 Computer Use 工具当作 Python 项目运行时依赖。
 
-实验入口只要求 URL：`lab run --url "https://实验链接"` 或 `lab run "https://实验链接"`。没有提示词或本地文档时，运行器使用默认任务：读取右侧 Instructions、按需点击 Next 翻页，并在左侧远程 VM 执行。当前默认模型与部署均为 `gpt-6.1-terra`，模型端点为 `https://ais-wenjun.cognitiveservices.azure.com/openai/responses?api-version=2025-04-01-preview`。`FOUNDRY_ENDPOINT` 与 `FOUNDRY_DEPLOYMENT` 可显式覆盖；项目端点仍可通过 `--endpoint` 显式选择。
+实验入口只要求 URL：`lab run --url "https://实验链接"` 或 `lab run "https://实验链接"`。没有提示词或本地文档时，运行器使用默认任务：读取右侧 Instructions、按需点击 Next 翻页，并在左侧远程 VM 执行。当前默认模型与部署均为 `gpt-6.1-terra`，模型端点为 `https://oai-labrunner-prod-wus3.openai.azure.com/openai/v1/responses`。`FOUNDRY_ENDPOINT` 与 `FOUNDRY_DEPLOYMENT` 可显式覆盖；项目端点仍可通过 `--endpoint` 显式选择。
 
 ## 2. Foundry 认证架构
 
