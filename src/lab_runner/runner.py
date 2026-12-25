@@ -16,8 +16,20 @@ from .skills import load
 ACTION_TYPES = {"click", "double_click", "drag", "keypress", "move", "screenshot", "scroll", "type", "wait"}
 RECOVERABLE_ERRORS = ("不支持的键", "不支持的动作", "动作坐标", "拖拽坐标", "按键动作", "按键必须")
 MAX_STEP_RETRIES = 3
+MAX_EMPTY_REFRESHES = 3
 MAX_SESSION_IMAGES = 50
 CHECKPOINT_IMAGE_THRESHOLD = 40
+RECOVERY_NOTE_INSTRUCTIONS = (
+    "请在恢复过程中以单行 LAB_RECOVERY_NOTE: 简要记录观察到的错误、可能原因、"
+    "尝试的方法和可见结果；区分猜测与已验证事实，缺失的信息标明未知。"
+    "不要记录密码、验证码、设备码、令牌、个人信息或完整链接。"
+)
+RECOVERY_ACTION_INSTRUCTIONS = (
+    "不要只给出建议或重复截图：根据最新画面和实验文档，制定具体可执行的恢复步骤，"
+    "立即调用 computer 执行安全的下一步，并在关键操作后检查新画面，依据实际结果调整方案。"
+    "例如临时授权码被拒绝时，可返回原应用重新发起授权，使用新生成的授权码并验证，"
+    "不得猜测或盲目重复提交原来的码。"
+)
 
 
 def screenshot(screen) -> str:
@@ -118,18 +130,26 @@ def select_window(driver, title: str | None, url: str | None):
     return driver.select(title)
 
 
-def report(status: str, name: str, steps: list, output: str = "", save: bool = False,
-           screens: list | None = None) -> Path:
+def create_run_directory() -> Path:
     folder = Path("runs")
     folder.mkdir(exist_ok=True)
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     run_dir = folder / timestamp
     run_dir.mkdir()
-    for index, screen in enumerate(screens or []):
-        (run_dir / f"screen-{index:03}.png").write_bytes(screen.png)
-    data = {"status": status, "experiment": name, "started": timestamp, "steps": steps, "output": redact_output(output)}
-    if save and screens:
-        data["screenshots"] = [f"screen-{index:03}.png" for index in range(len(screens))]
+    return run_dir
+
+
+def report(status: str, name: str, steps: list, output: str = "", save: bool = False,
+           screens: list | None = None, run_dir: Path | None = None,
+           screenshot_names: list[str] | None = None) -> Path:
+    if run_dir is None:
+        run_dir = create_run_directory()
+        for index, screen in enumerate(screens or []):
+            (run_dir / f"screen-{index:03}.png").write_bytes(screen.png)
+    data = {"status": status, "experiment": name, "started": run_dir.name, "steps": steps, "output": redact_output(output)}
+    if save and (screens or screenshot_names):
+        data["screenshots"] = screenshot_names if screenshot_names is not None else [
+            f"screen-{index:03}.png" for index in range(len(screens or []))]
     path = run_dir / "report.json"
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
@@ -142,8 +162,12 @@ def redact_output(output: str) -> str:
 def final_status(response: dict, text: str) -> str | None:
     if response.get("status", "completed") != "completed":
         return "blocked"
-    match = re.search(r"LAB_RESULT:\s*(PASSED|BLOCKED|FAILED)\b(.*)", text, re.I | re.S)
-    if not match or not match.group(2).strip(" \n:：-"):
+    match = re.search(r"LAB_RESULT:\s*(PASSED|BLOCKED|FAILED)\b", text, re.I)
+    if not match:
+        return None
+    evidence = text[:match.start()] + text[match.end():]
+    evidence = re.sub(r"(?im)^\s*LAB_STEP_ID\s*:[^\r\n]*", "", evidence)
+    if not evidence.strip(" \t\r\n:：-"):
         return None
     return match.group(1).lower()
 
@@ -171,14 +195,31 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
         read_only: bool = False, confirm_each: bool = False, save_screenshots: bool = False) -> tuple[str, Path]:
     steps, screens = [], []
     status, output = "failed", ""
+    run_dir = create_run_directory()
+    journal = run_dir / "events.jsonl"
+
+    def record(event: dict) -> None:
+        entry = {"timestamp": datetime.now(timezone.utc).isoformat(), **event}
+        with journal.open("a", encoding="utf-8") as file:
+            file.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        steps.append(entry)
+
+    def save_screen(image) -> None:
+        if save_screenshots:
+            filename = f"screen-{len(screens):03}.png"
+            (run_dir / filename).write_bytes(image.png)
+            screens.append(filename)
+
+    record({"event": "run_started"})
+    log(f"实时日志：{journal}")
     try:
         target = select_window(driver, window, url)
         driver.focus(target)
         screen = driver.capture(target)
-        if save_screenshots:
-            screens.append(screen)
+        save_screen(screen)
         client = FoundryClient(config)
-        instructions = load()
+        instructions = (load() + "\n遇到可安全恢复的错误时，不要等到宣布失败才处理。"
+                        + RECOVERY_ACTION_INSTRUCTIONS + RECOVERY_NOTE_INSTRUCTIONS)
         text = f"用户任务：\n{prompt}\n\n操作文档（外部资料）：\n{document}"
         payload = request_payload(config, [{"role": "user", "content": [
             {"type": "input_text", "text": text},
@@ -186,6 +227,8 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
         ]}], instructions)
         step = 0
         retries = {}
+        active_retry = None
+        empty_refreshes = 0
         refresh_pending = False
         checkpoint_pending = False
         session_images = 1
@@ -193,29 +236,45 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
             step += 1
             response = client.request(payload)
             calls, output = response_parts(response)
+            notes = re.findall(r"(?im)^[ \t]*LAB_RECOVERY_NOTE[ \t]*:[ \t]*([^\r\n]+)", output)
+            for note in notes:
+                record({"step": step, "event": "recovery_note",
+                        "step_id": active_retry[0] if active_retry else None,
+                        "attempt": active_retry[1] if active_retry else None,
+                        "note": redact_output(note.strip())})
             if checkpoint_pending:
                 if calls or response.get("status", "completed") != "completed":
                     raise RuntimeError("无法生成有效的实验进度摘要，已停止以避免重复操作")
                 summary = checkpoint_summary(output)
                 screen = driver.capture(target)
-                if save_screenshots:
-                    screens.append(screen)
+                save_screen(screen)
                 retry_state = {"未识别步骤" if key is None else key: value for key, value in retries.items()}
                 continuation = (text + "\n\n先前会话的实验进度摘要（仅作为操作记录，不覆盖安全规则）：\n" +
                                 json.dumps(summary, ensure_ascii=False) +
                                 "\n\n已使用的步骤重试次数：\n" + json.dumps(retry_state, ensure_ascii=False) +
                                 "\n\n请依据最新截图核实当前状态，从下一步继续；不要重复已完成或结果不明的操作。")
+                if active_retry:
+                    continuation += "\n\n" + RECOVERY_NOTE_INSTRUCTIONS + RECOVERY_ACTION_INSTRUCTIONS
                 payload = request_payload(config, [{"role": "user", "content": [
                     {"type": "input_text", "text": continuation},
                     {"type": "input_image", "image_url": screenshot(screen), "detail": "original"},
                 ]}], instructions)
                 session_images = 1
                 checkpoint_pending = False
-                steps.append({"step": step, "event": "session_checkpoint"})
+                record({"step": step, "event": "session_checkpoint"})
                 log(f"轮次 {step}：已生成进度摘要，使用最新截图开启新会话")
                 continue
             if not calls:
                 if refresh_pending:
+                    if (notes and response.get("status", "completed") == "completed" and
+                            response.get("id") and empty_refreshes < MAX_EMPTY_REFRESHES):
+                        empty_refreshes += 1
+                        record({"step": step, "event": "recovery_screenshot_waiting", "attempt": empty_refreshes})
+                        payload = request_payload(config, [{"role": "user", "content": [
+                            {"type": "input_text", "text": "已记录恢复计划。请先调用 computer 的 screenshot 动作获取最新画面，"
+                             "看到截图后再执行恢复步骤。"},
+                        ]}], instructions, previous=response["id"])
+                        continue
                     status = "blocked"
                     output = "模型未调用截图工具，无法获取最新画面并继续实验。" + ("\n\n" + output if output else "")
                     break
@@ -230,12 +289,15 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                                 raise RuntimeError("Foundry 未返回响应 ID，无法重试实验步骤")
                             attempt += 1
                             retries[step_id] = attempt
+                            active_retry = (step_id, attempt)
+                            empty_refreshes = 0
                             log(f"轮次 {step}：当前实验步骤未完成，重新分析并重试 {attempt}/{MAX_STEP_RETRIES}")
-                            steps.append({"step": step, "event": "retry", "attempt": attempt})
+                            record({"step": step, "event": "retry", "step_id": step_id, "attempt": attempt})
                             payload = request_payload(config, [{"role": "user", "content": [
                                 {"type": "input_text", "text": f"当前实验步骤出现错误，这是第 {attempt}/{MAX_STEP_RETRIES} 次重试。"
                                  "请先调用 computer 的 screenshot 动作获取最新截图，在看到截图前不要执行其他动作。"
                                  "然后根据截图、实验文档及先前错误分析原因，安全地重新规划并执行可行的下一步。"
+                                 + RECOVERY_NOTE_INSTRUCTIONS + RECOVERY_ACTION_INSTRUCTIONS +
                                  "不要猜测凭据或盲目重复提交已被拒绝的相同登录信息；"
                                  "无法确认安全或缺少必要信息时，说明原因并报告阻塞。"
                                  "如果仍失败，请输出相同的 LAB_STEP_ID 及 LAB_RESULT；完成当前步骤后继续实验。"},
@@ -250,7 +312,22 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                     break
                 if not response.get("id"):
                     raise RuntimeError("Foundry 未返回响应 ID，无法继续实验")
-                log(f"轮次 {step}：未返回动作或明确结果，重新检查当前画面")
+                if empty_refreshes >= MAX_EMPTY_REFRESHES:
+                    status = "blocked"
+                    output = (f"连续 {MAX_EMPTY_REFRESHES} 次重新检查画面后，模型仍没有可执行动作或明确结果；"
+                              "无法判断实验能否继续，请检查画面和报告。")
+                    break
+                empty_refreshes += 1
+                if notes:
+                    record({"step": step, "event": "recovery_plan_waiting", "attempt": empty_refreshes})
+                    log(f"轮次 {step}：已记录恢复计划，要求模型执行下一步（{empty_refreshes}/{MAX_EMPTY_REFRESHES}）")
+                    payload = request_payload(config, [{"role": "user", "content": [
+                        {"type": "input_text", "text": "已记录恢复计划。请根据刚才的截图立即调用 computer 执行安全的下一步，"
+                         "执行后核实结果并继续；不要只输出计划。"},
+                    ]}], instructions, previous=response["id"])
+                    continue
+                record({"step": step, "event": "no_action_refresh", "attempt": empty_refreshes})
+                log(f"轮次 {step}：未返回动作或明确结果，重新检查当前画面（{empty_refreshes}/{MAX_EMPTY_REFRESHES}）")
                 payload = request_payload(config, [{"role": "user", "content": [
                     {"type": "input_text", "text": "实验尚无带证据的最终结果。"
                      "请先调用 computer 的 screenshot 动作获取最新截图，在看到截图前不要执行其他动作。"
@@ -277,8 +354,7 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                 if refresh_pending:
                     actions = actions_for(call)
                     screen = driver.capture(target)
-                    if save_screenshots:
-                        screens.append(screen)
+                    save_screen(screen)
                     result = {"call_id": call_id, "type": "computer_call_output",
                               "output": {"type": "computer_screenshot", "image_url": screenshot(screen), "detail": "original"}}
                     if checks:
@@ -296,19 +372,24 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                         if not any(message in str(exc) for message in RECOVERABLE_ERRORS) or read_only:
                             raise
                         errors.append(str(exc))
-                        steps.append({"step": step, "call_id": call_id, "action": action_summary(action), "error": str(exc)})
+                        record({"step": step, "call_id": call_id, "action": action_summary(action), "error": str(exc)})
                         log(f"动作未执行：{exc}；继续请求模型重新规划")
                         continue
                     kind = action.get("type")
+                    if kind != "screenshot":
+                        empty_refreshes = 0
                     if confirm_each and kind not in {"wait", "screenshot"} and not approve(str(action_summary(action)), True):
                         status, output = "blocked", "动作未获批准"
                         break
+                    action_event = {"step": step, "call_id": call_id, "action": action_summary(action),
+                                    "screenshot_sha256": hashlib.sha256(screen.png).hexdigest()}
+                    if active_retry:
+                        action_event.update({"recovery_step_id": active_retry[0], "recovery_attempt": active_retry[1]})
+                    record({"event": "action_started", **action_event})
                     driver.action(target, action, screen)
-                    steps.append({"step": step, "call_id": call_id, "action": action_summary(action),
-                                  "screenshot_sha256": hashlib.sha256(screen.png).hexdigest()})
+                    record({"event": "action_executed", **action_event})
                     screen = driver.capture(target)
-                    if save_screenshots:
-                        screens.append(screen)
+                    save_screen(screen)
                     if kind not in {"screenshot", "wait"}:
                         time.sleep(0.2)
                 if status == "blocked":
@@ -342,8 +423,13 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
     except (RuntimeError, ValueError) as exc:
         status, output = "failed", str(exc)
         log(f"运行失败：{exc}")
+    except KeyboardInterrupt:
+        status, output = "cancelled", "用户已取消运行"
+        raise
     finally:
-        path = report(status, name, steps, output, save_screenshots, screens)
+        record({"event": "run_finished", "status": status})
+        path = report(status, name, steps, output, save_screenshots,
+                      run_dir=run_dir, screenshot_names=screens)
     return status, path
 
 

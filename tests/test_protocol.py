@@ -165,8 +165,10 @@ class ProtocolTests(unittest.TestCase):
     def test_final_status_requires_visible_evidence(self):
         self.assertEqual(final_status({}, "LAB_RESULT: PASSED：看到绿色成功标记"), "passed")
         self.assertEqual(final_status({}, "LAB_RESULT: BLOCKED：页面加载中"), "blocked")
+        self.assertEqual(final_status({}, "设备授权失败。\nLAB_RESULT: FAILED"), "failed")
         self.assertIsNone(final_status({}, "已完成"))
         self.assertIsNone(final_status({}, "LAB_RESULT: PASSED"))
+        self.assertIsNone(final_status({}, "LAB_STEP_ID: signin-1\nLAB_RESULT: FAILED"))
         self.assertEqual(final_status({"status": "failed"}, ""), "blocked")
 
     def test_document_text_and_missing_file(self):
@@ -190,6 +192,45 @@ class ProtocolTests(unittest.TestCase):
         text = load()
         for name in ("lab-doc-reader", "visual-navigator", "vm-operator", "checkpoint-verifier", "safe-execution", "recovery-reporter"):
             self.assertIn(name, text)
+
+    def test_multiline_document_copy_paste_is_in_model_instructions(self):
+        class Driver:
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                return self_screen
+            def action(self, window, action, screen):
+                executed.append(action)
+
+        self_screen = self.screen
+        executed = []
+        copy = {"type": "click", "x": 3, "y": 1}
+        focus = {"type": "click", "x": 1, "y": 1}
+        paste = {"type": "keypress", "keys": ["CTRL", "V"]}
+        responses = [
+            {"id": "copy", "status": "in_progress", "output": [
+                {"type": "computer_call", "call_id": "copy-call", "actions": [copy]}]},
+            {"id": "paste", "status": "in_progress", "output": [
+                {"type": "computer_call", "call_id": "paste-call", "actions": [focus, paste]}]},
+            {"id": "done", "status": "completed", "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": "LAB_RESULT: PASSED：已确认完成"}]}]},
+        ]
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.runner.time.sleep"):
+            client.return_value.request.side_effect = responses
+            status, _ = run(Config(), Driver(), "继续", "输入文档中的多行文本")
+            self.assertEqual(status, "passed")
+            self.assertEqual(executed, [copy, focus, paste])
+            instructions = client.return_value.request.call_args_list[0].args[0]["instructions"]
+            self.assertIn("Copy", instructions)
+            self.assertIn("Ctrl+V", instructions)
+            self.assertIn("不要点击文档的 Type", instructions)
+            self.assertIn("提交前", instructions)
+            self.assertIn("不要在同一批动作中粘贴后立即按 Enter", instructions)
+            self.assertIn("跨虚拟机剪贴板不可用", instructions)
 
     def test_lab_steps_do_not_trigger_keyword_approval(self):
         class Driver:
@@ -472,6 +513,7 @@ class ProtocolTests(unittest.TestCase):
             restart = client.return_value.request.call_args_list[4].args[0]
             self.assertNotIn("previous_response_id", restart)
             self.assertIn('"signin-1": 1', restart["input"][0]["content"][0]["text"])
+            self.assertIn("LAB_RECOVERY_NOTE", restart["input"][0]["content"][0]["text"])
             retry = client.return_value.request.call_args_list[5].args[0]
             self.assertIn("2/3", retry["input"][0]["content"][0]["text"])
 
@@ -587,6 +629,268 @@ class ProtocolTests(unittest.TestCase):
             result = json.loads(path.read_text(encoding="utf-8"))
             self.assertIn("3 次", result["output"])
             self.assertIn("可能", result["output"])
+
+    def test_failure_before_marker_retries_and_records_recovery_notes(self):
+        class Driver:
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                return self_screen
+            def action(self, window, action, screen):
+                pass
+
+        self_screen = self.screen
+        failure = {"id": "failure", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text",
+                "text": "LAB_STEP_ID: signin-1\n页面拒绝设备授权，原因尚不确定。\nLAB_RESULT: FAILED"}]}]}
+        recovery = {"id": "recovery", "status": "in_progress", "output": [
+            {"type": "message", "content": [{"type": "output_text",
+                "text": "LAB_RECOVERY_NOTE: 设备授权被拒绝，可能已过期；尝试重新发起登录。"}]},
+            {"type": "computer_call", "call_id": "retry-action", "actions": [{"type": "click", "x": 2, "y": 2}]}]}
+        passed = {"id": "passed", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text",
+                "text": "LAB_RECOVERY_NOTE: 已看到登录成功页面。\nLAB_RESULT: PASSED：实验完成"}]}]}
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.runner.time.sleep"):
+            client.return_value.request.side_effect = [failure, screenshot_call("refresh"), recovery, passed]
+            status, path = run(Config(), Driver(), "继续", "实验文档")
+            self.assertEqual(status, "passed")
+            retry_prompt = client.return_value.request.call_args_list[1].args[0]["input"][0]["content"][0]["text"]
+            self.assertIn("1/3", retry_prompt)
+            self.assertIn("LAB_RECOVERY_NOTE", retry_prompt)
+            events = json.loads(path.read_text(encoding="utf-8"))["steps"]
+            notes = [event for event in events if event.get("event") == "recovery_note"]
+            self.assertEqual([note["attempt"] for note in notes], [1, 1])
+            self.assertTrue(all(note["step_id"] == "signin-1" for note in notes))
+            self.assertIn("可能已过期", notes[0]["note"])
+            self.assertIn("登录成功", notes[1]["note"])
+
+    def test_recovery_plan_executes_and_is_recorded_while_running(self):
+        self_screen = self.screen
+        state = {"journal": None, "actions": []}
+
+        def events():
+            return [json.loads(line) for line in state["journal"].read_text(encoding="utf-8").splitlines()]
+
+        class Driver:
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                return self_screen
+            def action(self, window, action, screen):
+                self_test.assertEqual(events()[-1]["event"], "action_started")
+                state["actions"].append(action)
+
+        self_test = self
+        failure = {"id": "failure", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text",
+                "text": "LAB_STEP_ID: signin-1\n授权被拒绝。\nLAB_RESULT: FAILED"}]}]}
+        note = {"id": "plan", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text",
+                "text": "LAB_RECOVERY_NOTE: 尝试重新发起授权并验证结果。"}]}]}
+        action = {"id": "action", "status": "in_progress", "output": [
+            {"type": "computer_call", "call_id": "repair", "actions": [
+                {"type": "type", "text": "secret-test-only"}]}]}
+        passed = {"id": "passed", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "LAB_RESULT: PASSED：已确认完成"}]}]}
+
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.runner.time.sleep"):
+            responses = iter([failure, screenshot_call("refresh"), note, action, passed])
+            def request(payload):
+                if state["journal"] is None:
+                    run_dir = next((Path(temp) / "runs").iterdir())
+                    state["journal"] = run_dir / "events.jsonl"
+                    self.assertTrue(state["journal"].exists())
+                    self.assertTrue((run_dir / "screen-000.png").exists())
+                if payload.get("previous_response_id") == "plan":
+                    self.assertEqual(events()[-2]["event"], "recovery_note")
+                    self.assertIn("执行", payload["input"][0]["content"][0]["text"])
+                if payload.get("previous_response_id") == "action":
+                    self.assertEqual(events()[-1]["event"], "action_executed")
+                    self.assertTrue((state["journal"].parent / "screen-002.png").exists())
+                return next(responses)
+            client.return_value.request.side_effect = request
+            status, path = run(Config(), Driver(), "继续", "实验文档", save_screenshots=True)
+            self.assertEqual(status, "passed")
+            self.assertEqual(len(state["actions"]), 1)
+            self.assertEqual(state["journal"].parent, path.parent)
+            self.assertNotIn("secret-test-only", state["journal"].read_text(encoding="utf-8"))
+            self.assertEqual(len(json.loads(path.read_text(encoding="utf-8"))["screenshots"]), 3)
+            action_events = [event for event in events() if event.get("event") == "action_executed"]
+            self.assertEqual(action_events[0]["recovery_attempt"], 1)
+
+    def test_recovery_can_start_before_model_declares_failure(self):
+        class Driver:
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                return self_screen
+            def action(self, window, action, screen):
+                executed.append(action)
+
+        self_screen = self.screen
+        executed = []
+        note = {"id": "plan", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text",
+                "text": "LAB_RECOVERY_NOTE: 授权被拒绝，尝试重新发起授权。"}]}]}
+        action = {"id": "action", "status": "in_progress", "output": [
+            {"type": "computer_call", "call_id": "repair", "actions": [{"type": "click", "x": 2, "y": 2}]}]}
+        passed = {"id": "passed", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "LAB_RESULT: PASSED：已确认完成"}]}]}
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.runner.time.sleep"):
+            client.return_value.request.side_effect = [note, action, passed]
+            status, path = run(Config(), Driver(), "继续", "实验文档")
+            self.assertEqual(status, "passed")
+            self.assertEqual(len(executed), 1)
+            self.assertIn("不要等到宣布失败", client.return_value.request.call_args_list[0].args[0]["instructions"])
+            events = json.loads(path.read_text(encoding="utf-8"))["steps"]
+            self.assertTrue(any(event.get("event") == "recovery_note" for event in events))
+
+    def test_recovery_note_before_requested_screenshot_can_continue(self):
+        class Driver:
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                return self_screen
+            def action(self, window, action, screen):
+                executed.append(action)
+
+        self_screen = self.screen
+        executed = []
+        failure = {"id": "failure", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "授权失败。\nLAB_RESULT: FAILED"}]}]}
+        note = {"id": "plan", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "LAB_RECOVERY_NOTE: 先检查画面。"}]}]}
+        action = {"id": "action", "status": "in_progress", "output": [
+            {"type": "computer_call", "call_id": "repair", "actions": [{"type": "click", "x": 2, "y": 2}]}]}
+        passed = {"id": "passed", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "LAB_RESULT: PASSED：已确认完成"}]}]}
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.runner.time.sleep"):
+            client.return_value.request.side_effect = [failure, note, screenshot_call("refresh"), action, passed]
+            status, _ = run(Config(), Driver(), "继续", "实验文档")
+            self.assertEqual(status, "passed")
+            self.assertEqual(len(executed), 1)
+            prompt = client.return_value.request.call_args_list[2].args[0]
+            self.assertEqual(prompt["previous_response_id"], "plan")
+            self.assertIn("screenshot", prompt["input"][0]["content"][0]["text"])
+
+    def test_failed_driver_action_leaves_started_but_not_executed_event(self):
+        class Driver:
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                return self_screen
+            def action(self, window, action, screen):
+                raise RuntimeError("输入失败")
+
+        self_screen = self.screen
+        action = {"id": "action", "status": "in_progress", "output": [
+            {"type": "computer_call", "call_id": "repair", "actions": [{"type": "click", "x": 2, "y": 2}]}]}
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            client.return_value.request.return_value = action
+            status, path = run(Config(), Driver(), "继续", "实验文档")
+            self.assertEqual(status, "failed")
+            events = [json.loads(line) for line in (path.parent / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(any(event.get("event") == "action_started" for event in events))
+            self.assertFalse(any(event.get("event") == "action_executed" for event in events))
+            self.assertEqual(events[-1]["status"], "failed")
+
+    def test_interruption_preserves_live_events_and_cancelled_report(self):
+        class Driver:
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                return self_screen
+            def action(self, window, action, screen):
+                raise KeyboardInterrupt()
+
+        self_screen = self.screen
+        action = {"id": "action", "status": "in_progress", "output": [
+            {"type": "computer_call", "call_id": "repair", "actions": [{"type": "click", "x": 2, "y": 2}]}]}
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            client.return_value.request.return_value = action
+            with self.assertRaises(KeyboardInterrupt):
+                run(Config(), Driver(), "继续", "实验文档")
+            run_dir = next((Path(temp) / "runs").iterdir())
+            events = [json.loads(line) for line in (run_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(any(event.get("event") == "action_started" for event in events))
+            self.assertFalse(any(event.get("event") == "action_executed" for event in events))
+            self.assertEqual(events[-1]["status"], "cancelled")
+            self.assertEqual(json.loads((run_dir / "report.json").read_text(encoding="utf-8"))["status"], "cancelled")
+
+    def test_repeated_text_only_refresh_stops_with_clear_protocol_error(self):
+        class Driver:
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                return self_screen
+
+        self_screen = self.screen
+        progress = {"id": "progress", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "正在检查"}]}]}
+        responses = [progress, screenshot_call("one"), progress, screenshot_call("two"),
+                     progress, screenshot_call("three"), progress]
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            client.return_value.request.side_effect = responses
+            status, path = run(Config(), Driver(), "继续", "实验文档")
+            self.assertEqual(status, "blocked")
+            self.assertEqual(client.return_value.request.call_count, 7)
+            result = json.loads(path.read_text(encoding="utf-8"))
+            self.assertIn("连续", result["output"])
+            self.assertIn("没有可执行动作", result["output"])
+
+    def test_executed_action_resets_no_progress_counter(self):
+        class Driver:
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                return self_screen
+            def action(self, window, action, screen):
+                pass
+
+        self_screen = self.screen
+        progress = {"id": "progress", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "正在检查"}]}]}
+        wait = {"id": "wait", "status": "in_progress", "output": [
+            {"type": "computer_call", "call_id": "wait-call", "actions": [{"type": "wait"}]}]}
+        passed = {"id": "passed", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "LAB_RESULT: PASSED：实验完成"}]}]}
+        responses = [progress, screenshot_call("one"), progress, screenshot_call("two"),
+                     progress, screenshot_call("three"), wait, progress, screenshot_call("four"), passed]
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            client.return_value.request.side_effect = responses
+            status, path = run(Config(), Driver(), "继续", "实验文档")
+            self.assertEqual(status, "passed")
+            events = json.loads(path.read_text(encoding="utf-8"))["steps"]
+            self.assertEqual([event["attempt"] for event in events if event.get("event") == "no_action_refresh"],
+                             [1, 2, 3, 1])
 
     def test_retry_budget_is_independent_for_distinct_steps(self):
         class Driver:
