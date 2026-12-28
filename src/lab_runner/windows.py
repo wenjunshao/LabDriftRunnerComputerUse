@@ -1,4 +1,5 @@
 import ctypes
+import math
 import os
 import struct
 import time
@@ -6,6 +7,8 @@ import zlib
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
+
+from .runtime import MAX_WAIT_SECONDS
 
 
 @dataclass
@@ -204,7 +207,11 @@ class WindowsDriver:
         kind = action.get("type")
         if kind in {"screenshot", "wait"}:
             if kind == "wait":
-                time.sleep(min(float(action.get("duration", 1)), 20))
+                duration = action.get("duration", 1)
+                if (isinstance(duration, bool) or not isinstance(duration, (int, float))
+                        or not math.isfinite(duration) or duration <= 0):
+                    raise ValueError("等待时间必须是有限正数")
+                time.sleep(min(float(duration), MAX_WAIT_SECONDS))
             return
         if kind == "type":
             self.type_text(action.get("text", ""))
@@ -273,11 +280,22 @@ class WindowsDriver:
     def type_text(self, text: str):
         if not isinstance(text, str):
             raise ValueError("输入动作必须包含文本")
-        encoded = text.encode("utf-16-le", errors="surrogatepass")
-        for offset in range(0, len(encoded), 2):
-            unit = int.from_bytes(encoded[offset:offset + 2], "little")
-            for flags in (4, 6):
-                self.send_key(0, unit, flags)
+        for character in text:
+            if character.isascii() and (character.isprintable() or character in "\n\t"):
+                key = {"\n": "ENTER", "\t": "TAB"}.get(character, character)
+                codes = key_codes([key])
+                if character.isupper():
+                    codes.insert(0, (16, 0, 0))
+                for code, scan, flags in codes:
+                    self.send_key(code, scan, flags)
+                for code, scan, flags in reversed(codes):
+                    self.send_key(code, scan, flags | 2)
+            else:
+                encoded = character.encode("utf-16-le", errors="surrogatepass")
+                for offset in range(0, len(encoded), 2):
+                    unit = int.from_bytes(encoded[offset:offset + 2], "little")
+                    for flags in (4, 6):
+                        self.send_key(0, unit, flags)
 
     def send_key(self, code: int, scan: int, flags: int):
         event = INPUT()

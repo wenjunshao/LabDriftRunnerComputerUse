@@ -10,9 +10,11 @@ from unittest.mock import patch
 
 from lab_runner.cli import parser
 from lab_runner.config import Config, DEFAULT_ENDPOINT, DEFAULT_PROMPT, add_experiment, experiments
+from lab_runner.decisions import parse_decision
 from lab_runner.documents import read
 from lab_runner.foundry import FoundryClient, FoundryError, _credential, endpoint_options, request_payload, response_parts
-from lab_runner.runner import actions_for, final_status, run, select_window, validate
+from lab_runner.runner import RunLimits, actions_for, final_status, report, run, select_window, validate
+from lab_runner.runtime import RunBudget, RunJournal, RunLimitExceeded
 from lab_runner.skills import load
 from lab_runner.windows import Screen, Window, WindowsDriver, png
 
@@ -120,15 +122,445 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(key_codes(["ARROWDOWN"]), [(40, 0, 0)])
         self.assertEqual(key_codes(["-"]), [(189, 0, 0)])
 
-    def test_wait_duration_is_capped_at_twenty_seconds(self):
+    def test_driver_preserves_long_wait_and_caps_at_hard_limit(self):
         driver = WindowsDriver.__new__(WindowsDriver)
         driver.user = SimpleNamespace(GetForegroundWindow=lambda: self.window.hwnd)
         with patch("lab_runner.windows.time.sleep") as sleep:
             for action, expected in (({"type": "wait"}, 1), ({"type": "wait", "duration": 15}, 15),
-                                     ({"type": "wait", "duration": 20}, 20), ({"type": "wait", "duration": 30}, 20)):
+                                     ({"type": "wait", "duration": 60}, 60), ({"type": "wait", "duration": 180}, 120)):
                 with self.subTest(action=action):
                     driver.action(self.window, action, self.screen)
                     sleep.assert_called_with(expected)
+        with self.assertRaises(ValueError):
+            driver.action(self.window, {"type": "wait", "duration": -1}, self.screen)
+
+    def test_ascii_text_uses_remote_compatible_keys_and_preserves_case(self):
+        driver = WindowsDriver.__new__(WindowsDriver)
+        with patch.object(driver, "send_key") as send:
+            driver.type_text("aA:@\n")
+        self.assertEqual([call.args for call in send.call_args_list], [
+            (65, 0, 0), (65, 0, 2),
+            (16, 0, 0), (65, 0, 0), (65, 0, 2), (16, 0, 2),
+            (16, 0, 0), (186, 0, 0), (186, 0, 2), (16, 0, 2),
+            (16, 0, 0), (50, 0, 0), (50, 0, 2), (16, 0, 2),
+            (13, 0, 0), (13, 0, 2),
+        ])
+
+    def test_non_ascii_text_preserves_unicode_input(self):
+        driver = WindowsDriver.__new__(WindowsDriver)
+        with patch.object(driver, "send_key") as send:
+            driver.type_text("\u4e2d")
+        self.assertEqual([call.args for call in send.call_args_list],
+                         [(0, 0x4e2d, 4), (0, 0x4e2d, 6)])
+
+    def test_batch_captures_once_without_fixed_wait(self):
+        order = []
+        screen = self.screen
+        class Driver:
+            def select(self, title):
+                return screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                order.append("capture")
+                return screen
+            def action(self, window, action, screen):
+                order.append("action")
+        responses = [
+            {"id": "batch", "output": [{"type": "computer_call", "call_id": "keys",
+                "actions": [{"type": "keypress", "keys": ["A"]},
+                            {"type": "keypress", "keys": ["B"]}]}]},
+            {"id": "done", "output_text": "LAB_RESULT: PASSED: visible result"},
+        ]
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.runner.time.sleep") as sleep:
+            client.return_value.request.side_effect = responses
+            status, path = run(Config(), Driver(), "task", "document")
+            self.assertEqual(status, "passed")
+            self.assertEqual(order, ["capture", "action", "action", "capture"])
+            sleep.assert_not_called()
+            report_data = json.loads(path.read_text(encoding="utf-8"))
+            events = [json.loads(line) for line in (path.parent / report_data["events_file"])
+                      .read_text(encoding="utf-8").splitlines()]
+            finished = [event for event in events if event.get("event") == "model_request_finished"]
+            self.assertEqual(len(finished), 2)
+            self.assertTrue(all(event["elapsed_seconds"] >= 0 for event in finished))
+            self.assertEqual(report_data["model_requests"]["count"], 2)
+            self.assertFalse(any(event.get("event") in {
+                "model_request_started", "model_request_finished", "screenshot_captured"}
+                for event in report_data["steps"]))
+            self.assertFalse((path.parent / "screenshots").exists())
+
+    def test_run_limits_validate_time_and_action_budgets(self):
+        for values in ({"step_timeout_seconds": 0}, {"request_timeout_seconds": float("inf")},
+                       {"max_wait_seconds": 121}, {"max_actions": 0}, {"max_step_retries": -1}):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                RunLimits(**values)
+
+    def test_loading_uses_ai_wait_once_and_preserves_operation_budget_and_timing(self):
+        now = [0.0]
+        executed = []
+        def action(window, item, screen):
+            executed.append(item)
+            now[0] += item.get("duration", 0) if item["type"] == "wait" else (
+                12 if item["type"] == "click" else 0)
+        driver = SimpleNamespace(select=lambda title: self.window, focus=lambda window: None,
+                                 capture=lambda window: self.screen, action=action)
+        responses = []
+        for i in range(7):
+            responses.append({"id": f"wait-{i}", "output": [
+                {"type": "message", "content": [{"type": "output_text", "text": "LAB_DECISION: " +
+                    json.dumps({"state": "loading", "step_id": "generate", "step_title": "Generate app",
+                                "document_location": "Exercise 2 Task 1 Step 2",
+                                "evidence": "agent running", "wait_seconds": 30 if i == 0 else 20})}]},
+                {"type": "computer_call", "call_id": f"wait-call-{i}",
+                 "actions": [{"type": "wait", "duration": 1}, {"type": "click", "x": 2, "y": 2}]},
+                {"type": "computer_call", "call_id": f"observe-{i}",
+                 "actions": [{"type": "wait"}]}]})
+        responses.extend([
+            {"id": "click", "output": [
+                {"type": "message", "content": [{"type": "output_text", "text":
+                    'LAB_DECISION: {"state":"acting","step_id":"generate","evidence":"result ready","wait_seconds":15}'}]},
+                {"type": "computer_call", "call_id": "click", "actions": [{"type": "click", "x": 2, "y": 2}]}]},
+            {"id": "done", "output_text":
+                'LAB_DECISION: {"state":"completed","step_id":"generate","evidence":"result verified"}\nLAB_RESULT: PASSED'},
+        ])
+        def request(payload, timeout):
+            now[0] += 5
+            return responses.pop(0)
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.runner.time.monotonic", side_effect=lambda: now[0]), \
+             patch("lab_runner.runner.RunBudget", side_effect=lambda limits: RunBudget(limits, clock=lambda: now[0])), \
+             patch("lab_runner.runner.log") as log:
+            client.return_value.request.side_effect = request
+            status, path = run(Config(), driver, "task", "document",
+                               limits=RunLimits(max_actions=1, max_actions_per_step=1, max_wait_seconds=20))
+            self.assertEqual(status, "passed")
+            self.assertEqual([a["duration"] for a in executed if a["type"] == "wait"], [20] * 7 + [15])
+            self.assertEqual([a["type"] for a in executed[-2:]], ["click", "wait"])
+            self.assertEqual(len([a for a in executed if a["type"] == "click"]), 1)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(data["action_count"], 1)
+            self.assertEqual(data["timing"], {"model_request_seconds": 45,
+                                             "action_execution_seconds": 12, "scheduled_wait_seconds": 155})
+            step = data["document_steps"][0]
+            self.assertEqual(step["document_location"], "Exercise 2 Task 1 Step 2")
+            self.assertEqual(step["state"], "completed")
+            self.assertGreaterEqual(step["elapsed_seconds"], 140)
+            state = json.loads((path.parent / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["document_steps"], data["document_steps"])
+            self.assertTrue(any("步骤核验" in call.args[0] for call in log.call_args_list))
+            self.assertTrue(any("AI 建议等待 15 秒；Python 实际等待 15 秒" in call.args[0]
+                                for call in log.call_args_list))
+            waits = [e for e in data["steps"] if e.get("event") == "wait_scheduled"]
+            self.assertEqual([e["requested_seconds"] for e in waits], [30] + [20] * 6 + [15])
+            self.assertEqual(waits[0]["wait_seconds"], 20)
+            self.assertTrue(any("AI 建议等待 30 秒；Python 实际等待 20 秒" in call.args[0]
+                                for call in log.call_args_list))
+
+    def test_browser_navigation_shortcuts_reject_remaining_batch_without_input(self):
+        for keys in (["CTRL", "T"], ["CTRL+SHIFT+TAB"], ["CTRL", "L"], ["ALT", "D"],
+                     ["CTRL", "W"], ["CTRL", "N"], ["ALT", "TAB"], ["F6"]):
+            with self.subTest(keys=keys), self.assertRaisesRegex(ValueError, "实验范围"):
+                validate({"type": "keypress", "keys": keys}, self.screen)
+        actions = []
+        driver = SimpleNamespace(select=lambda title: self.window, focus=lambda window: None,
+                                 capture=lambda window: self.screen,
+                                 action=lambda window, action, screen: actions.append(action))
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            client.return_value.request.side_effect = [
+                {"id": "unsafe", "output": [{"type": "computer_call", "call_id": "unsafe", "actions": [
+                    {"type": "keypress", "keys": ["CTRL", "T"]},
+                    {"type": "type", "text": "https://unrelated.test"}]},
+                    {"type": "computer_call", "call_id": "unsafe-next", "actions": [
+                        {"type": "keypress", "keys": ["ENTER"]}]}]},
+                {"id": "done", "output_text": "LAB_RESULT: BLOCKED: cannot locate VM"},
+            ]
+            status, path = run(Config(), driver, "task", "document", limits=RunLimits(max_step_retries=0))
+            self.assertEqual(status, "blocked")
+            self.assertEqual(actions, [])
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["action_count"], 0)
+            followup = client.return_value.request.call_args_list[1].args[0]
+            self.assertIn("实验范围", str(followup["input"]))
+
+    def test_wait_action_requires_explicit_ai_duration(self):
+        for action in ({"type": "wait"}, {"type": "wait", "duration": 0}):
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "等待时间"):
+                validate(action, self.screen)
+        validate({"type": "wait", "duration": 15}, self.screen)
+
+    def test_short_ui_and_long_task_waits_delay_next_model_request_exactly(self):
+        for seconds in (0.5, 60):
+            with self.subTest(seconds=seconds):
+                now = [0.0]
+                requested_at = []
+                def action(window, item, screen):
+                    if item["type"] == "wait":
+                        now[0] += item["duration"]
+                driver = SimpleNamespace(select=lambda title: self.window, focus=lambda window: None,
+                                         capture=lambda window: self.screen, action=action)
+                responses = [
+                    {"id": "waiting", "output": [
+                        {"type": "message", "content": [{"type": "output_text", "text": "LAB_DECISION: " +
+                            json.dumps({"state": "loading", "step_id": "task", "evidence": "pending",
+                                        "wait_seconds": seconds})}]},
+                        {"type": "computer_call", "call_id": "wait", "actions": [{"type": "wait"}]}]},
+                    {"id": "done", "output_text":
+                        'LAB_DECISION: {"state":"completed","step_id":"task","evidence":"result visible"}\nLAB_RESULT: PASSED'},
+                ]
+                def request(payload, timeout):
+                    requested_at.append(now[0])
+                    return responses.pop(0)
+                with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+                     patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+                     patch("lab_runner.runner.RunBudget", side_effect=lambda limits: RunBudget(limits, clock=lambda: now[0])):
+                    client.return_value.request.side_effect = request
+                    status, path = run(Config(), driver, "task", "document")
+                    self.assertEqual(status, "passed")
+                    self.assertEqual(requested_at, [0, seconds])
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    waits = [e for e in data["steps"] if e.get("event") == "wait_scheduled"]
+                    self.assertEqual(waits[0]["wait_seconds"], seconds)
+
+    def test_unchanged_input_feedback_requests_observation_not_blind_retry(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                captures = [0]
+                actions = []
+                def capture(window):
+                    captures[0] += 1
+                    return replace(self.screen, png=b"changed") if changed and captures[0] > 1 else self.screen
+                driver = SimpleNamespace(select=lambda title: self.window, focus=lambda window: None,
+                                         capture=capture,
+                                         action=lambda window, action, screen: actions.append(action))
+                with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+                     patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+                     patch("lab_runner.runner.log") as log, patch("lab_runner.runner.time.sleep") as sleep:
+                    client.return_value.request.side_effect = [
+                        {"id": "input", "output": [{"type": "computer_call", "call_id": "input", "actions": [
+                            {"type": "click", "x": 2, "y": 1}]}]},
+                        {"id": "done", "output_text": "LAB_RESULT: PASSED: visible result"},
+                    ]
+                    status, _ = run(Config(), driver, "task", "document")
+                    self.assertEqual(status, "passed")
+                    self.assertEqual(len(actions), 1)
+                    sleep.assert_not_called()
+                    followup = client.return_value.request.call_args_list[1].args[0]["input"]
+                    self.assertEqual("不证明动作失败" in str(followup), not changed)
+                    self.assertTrue(any("click (2, 1)" in call.args[0] for call in log.call_args_list))
+
+    def test_observation_waits_still_stop_at_step_deadline(self):
+        now = [0.0]
+        driver = SimpleNamespace(select=lambda title: self.window, focus=lambda window: None,
+                                 capture=lambda window: self.screen,
+                                 action=lambda window, item, screen: now.__setitem__(0, now[0] + item["duration"]))
+        response = {"id": "wait", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text":
+                'LAB_DECISION: {"state":"loading","step_id":"generate","evidence":"running","wait_seconds":20}'}]},
+            {"type": "computer_call", "call_id": "wait", "actions": [{"type": "wait"}]}]}
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.runner.RunBudget", side_effect=lambda limits: RunBudget(limits, clock=lambda: now[0])):
+            client.return_value.request.return_value = response
+            status, path = run(Config(), driver, "task", "document", limits=RunLimits(step_timeout_seconds=40))
+            self.assertEqual(status, "blocked")
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(data["stop_reason"], "step_timeout")
+            self.assertEqual(data["action_count"], 0)
+            self.assertEqual(client.return_value.request.call_count, 2)
+
+    def test_standalone_report_saves_screenshots_in_subdirectory(self):
+        with tempfile.TemporaryDirectory() as temp, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            path = report("passed", "demo", [], save=True, screens=[self.screen])
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(data["screenshots"], ["screenshots/screen-000.png"])
+            self.assertEqual((path.parent / "screenshots" / "screen-000.png").read_bytes(),
+                             self.screen.png)
+            self.assertFalse((path.parent / "screen-000.png").exists())
+
+    def test_run_budget_caps_waits_and_enforces_step_deadline(self):
+        now = [10.0]
+        limits = RunLimits(step_timeout_seconds=3,
+                           max_wait_seconds=2, max_actions=2)
+        budget = RunBudget(limits, clock=lambda: now[0])
+        self.assertEqual(budget.wait_duration(10, "step-1"), 2)
+        now[0] += 3
+        with self.assertRaises(RunLimitExceeded) as caught:
+            budget.remaining("step-1")
+        self.assertEqual(caught.exception.reason, "step_timeout")
+
+    def test_long_experiment_has_no_total_deadline_but_steps_remain_bounded(self):
+        now = [0.0]
+        budget = RunBudget(RunLimits(step_timeout_seconds=900, max_wait_seconds=120),
+                           clock=lambda: now[0])
+        for index in range(5):
+            step_id = f"step-{index}"
+            budget.begin_step(step_id)
+            now[0] += 899
+            self.assertEqual(budget.wait_duration(15, step_id), 1)
+            budget.mark_step_completed(step_id)
+        self.assertGreater(budget.elapsed(), 3600)
+        budget.begin_step("step-5")
+        self.assertEqual(budget.request_timeout("step-5"), 120)
+        self.assertEqual(budget.wait_duration(15, "step-5"), 15)
+        budget.consume_action("step-5")
+        now[0] += 900
+        with self.assertRaises(RunLimitExceeded) as caught:
+            budget.remaining("step-5")
+        self.assertEqual(caught.exception.reason, "step_timeout")
+
+    def test_transition_between_steps_still_has_deadline(self):
+        now = [0.0]
+        budget = RunBudget(RunLimits(step_timeout_seconds=10), clock=lambda: now[0])
+        budget.begin_step("step-1")
+        budget.mark_step_completed("step-1")
+        now[0] = 9
+        self.assertEqual(budget.wait_duration(5, "step-1"), 1)
+        now[0] = 10
+        with self.assertRaises(RunLimitExceeded) as caught:
+            budget.remaining("step-1")
+        self.assertEqual(caught.exception.reason, "step_timeout")
+        self.assertIn("下一步骤", str(caught.exception))
+
+    def test_unverified_step_id_changes_do_not_reset_step_budgets(self):
+        now = [10.0]
+        limits = RunLimits(step_timeout_seconds=10,
+                           max_actions=10, max_actions_per_step=1)
+        budget = RunBudget(limits, clock=lambda: now[0])
+        budget.consume_action("step-1")
+        now[0] += 2
+        self.assertEqual(budget.remaining("invented-step"), 8)
+        with self.assertRaises(RunLimitExceeded) as caught:
+            budget.consume_action("invented-step")
+        self.assertEqual(caught.exception.reason, "budget_exhausted")
+
+        next_budget = RunBudget(limits, clock=lambda: now[0])
+        next_budget.remaining("step-1")
+        next_budget.mark_step_completed("step-1")
+        next_budget.request_timeout("step-1")
+        next_budget.begin_step("step-1")
+        next_budget.consume_action("step-1")
+        self.assertIsNone(next_budget.active_step_key)
+        self.assertEqual(next_budget.remaining("step-2"), 10)
+        next_budget.begin_step("step-2")
+        next_budget.consume_action("step-2")
+        self.assertEqual(next_budget.step_actions["step-2"], 1)
+
+    def test_verified_progress_does_not_rebind_budget_to_completed_step(self):
+        screen = self.screen
+        actions = []
+        driver = SimpleNamespace(select=lambda title: screen.window, focus=lambda window: None,
+                                 capture=lambda window: screen,
+                                 action=lambda window, action, image: actions.append(action))
+        responses = []
+        for index in range(3):
+            step_id = f"step-{index}"
+            responses.append({"id": f"acting-{index}", "output": [
+                {"type": "message", "content": [{"type": "output_text", "text":
+                    f'LAB_DECISION: {json.dumps({"state": "acting", "step_id": step_id, "evidence": "button visible"})}'}]},
+                {"type": "computer_call", "call_id": f"click-{index}",
+                 "actions": [{"type": "click", "x": 2, "y": 2}]}]})
+            responses.append({"id": f"verified-{index}", "output": [
+                {"type": "message", "content": [{"type": "output_text", "text":
+                    f'LAB_DECISION: {json.dumps({"state": "step_passed", "step_id": step_id, "evidence": "result visible"})}'}]},
+                {"type": "computer_call", "call_id": f"scroll-{index}",
+                 "actions": [{"type": "scroll", "x": 2, "y": 2, "scroll_y": 100}]}]})
+        responses.append({"id": "done", "output_text":
+                          'LAB_DECISION: {"state":"completed","step_id":"step-2","evidence":"all results visible"}\n'
+                          'LAB_RESULT: PASSED'})
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            client.return_value.request.side_effect = responses
+            status, path = run(Config(), driver, "task", "document",
+                               limits=RunLimits(max_actions_per_step=1))
+            self.assertEqual(status, "passed")
+            self.assertEqual(len(actions), 6)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["action_count"], 6)
+
+    def test_decision_parser_requires_structured_loading_and_document_issue(self):
+        loading = parse_decision(
+            'LAB_DECISION: {"state":"loading","step_id":"step-1","evidence":"spinner","wait_seconds":8}')
+        self.assertEqual(loading["wait_seconds"], 8)
+        with self.assertRaises(ValueError):
+            parse_decision('LAB_DECISION: {"state":"loading","step_id":"step-1"}')
+        mismatch = parse_decision(
+            'LAB_DECISION: {"state":"document_mismatch","step_id":"step-1","evidence":"error",'
+            '"document_issue":{"category":"missing_step","expected":"done","observed":"error",'
+            '"suggested_correction":"add retry step"}}')
+        self.assertEqual(mismatch["document_issue"]["category"], "missing_step")
+        with self.assertRaises(ValueError):
+            parse_decision('LAB_DECISION: not-json')
+        with self.assertRaises(ValueError):
+            parse_decision('LAB_DECISION: {"state":[]}')
+        self.assertEqual(parse_decision('LAB_DECISION: {"state":"acting"}\r\n')["state"], "acting")
+
+    def test_duplicate_decisions_replan_without_executing_ambiguous_actions(self):
+        actions = []
+        driver = SimpleNamespace(select=lambda title: self.window, focus=lambda window: None,
+                                 capture=lambda window: self.screen,
+                                 action=lambda window, action, screen: actions.append(action))
+        duplicate = {"id": "ambiguous", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text":
+                'LAB_STEP_ID: wrong-step\n'
+                'LAB_DECISION: {"state":"acting","step_id":"wrong-step","evidence":"first"}\n'
+                'LAB_DECISION: {"state":"loading","step_id":"wrong-step","evidence":"second","wait_seconds":5}'}]},
+            {"type": "computer_call", "call_id": "unsafe", "actions": [
+                {"type": "click", "x": 2, "y": 2}]}]}
+        verified = {"id": "verified", "output_text":
+                    'LAB_DECISION: {"state":"step_passed","step_id":"step-1","evidence":"result visible"}'}
+        passed = {"id": "done", "output_text":
+                  'LAB_DECISION: {"state":"completed","step_id":"step-2","evidence":"result visible"}\n'
+                  'LAB_RESULT: PASSED'}
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            client.return_value.request.side_effect = [verified, duplicate, passed]
+            status, path = run(Config(), driver, "task", "document")
+            self.assertEqual(status, "passed")
+            self.assertEqual(actions, [])
+            retry = client.return_value.request.call_args_list[2].args[0]
+            self.assertNotIn("previous_response_id", retry)
+            self.assertEqual([item["type"] for item in retry["input"][0]["content"]],
+                             ["input_text", "input_image"])
+            self.assertIn("未执行", retry["input"][0]["content"][0]["text"])
+            self.assertIn('"completed_steps": ["step-1"]', retry["input"][0]["content"][0]["text"])
+            data = json.loads(path.read_text(encoding="utf-8"))
+            errors = [event for event in data["steps"] if event.get("event") == "decision_protocol_error"]
+            self.assertEqual(errors[0]["decision_count"], 2)
+            self.assertEqual(errors[0]["rejected_call_count"], 1)
+            self.assertEqual(errors[0]["step_id"], "step-1")
+            self.assertEqual(data["action_count"], 0)
+
+    def test_decision_protocol_repairs_are_bounded(self):
+        driver = SimpleNamespace(select=lambda title: self.window, focus=lambda window: None,
+                                 capture=lambda window: self.screen)
+        duplicate = {"id": "ambiguous", "output_text":
+                     'LAB_DECISION: {"state":"acting"}\nLAB_DECISION: {"state":"uncertain"}'}
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            client.return_value.request.return_value = duplicate
+            status, path = run(Config(), driver, "task", "document",
+                               limits=RunLimits(max_empty_refreshes=2))
+            self.assertEqual(status, "failed")
+            self.assertEqual(client.return_value.request.call_count, 3)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(data["stop_reason"], "protocol_error")
+            self.assertEqual(len([e for e in data["steps"]
+                                  if e.get("event") == "decision_protocol_error"]), 3)
+
+    def test_run_journal_keeps_event_history_and_atomic_state_snapshot(self):
+        with tempfile.TemporaryDirectory() as temp:
+            journal = RunJournal(Path(temp))
+            journal.record({"event": "action_started"})
+            journal.update_state(current_step_id="step-1", step_status="acting")
+            self.assertEqual(json.loads(journal.path.read_text(encoding="utf-8").splitlines()[0])["sequence"], 1)
+            state = json.loads(journal.state_path.read_text(encoding="utf-8"))
+            self.assertEqual(state["current_step_id"], "step-1")
+            self.assertEqual(state["last_event_sequence"], 1)
+            self.assertFalse(journal.state_path.with_suffix(".tmp").exists())
 
     def test_recoverable_key_error_is_sent_back_to_model(self):
         class Driver:
@@ -188,10 +620,11 @@ class ProtocolTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 add_experiment("my-lab", {}, path)
 
-    def test_all_six_skills_loaded(self):
+    def test_experiment_auditor_skill_loaded(self):
         text = load()
-        for name in ("lab-doc-reader", "visual-navigator", "vm-operator", "checkpoint-verifier", "safe-execution", "recovery-reporter"):
-            self.assertIn(name, text)
+        self.assertIn("Sandbox 实验文档审计", text)
+        self.assertIn("LAB_DECISION", text)
+        self.assertIn("suggested_correction", text)
 
     def test_multiline_document_copy_paste_is_in_model_instructions(self):
         class Driver:
@@ -331,10 +764,119 @@ class ProtocolTests(unittest.TestCase):
             self.assertTrue(initial[1]["image_url"].startswith("data:image/png;base64,"))
             followup = second.args[0]
             self.assertEqual(followup["previous_response_id"], "response-1")
-            self.assertIn("实验没有轮次上限", followup["instructions"])
+            self.assertIn("实验不设总时限", followup["instructions"])
+            self.assertIn("LAB_DECISION", followup["instructions"])
             self.assertEqual(followup["input"][0]["call_id"], "call-1")
             self.assertEqual(followup["input"][0]["output"]["type"], "computer_screenshot")
             self.assertTrue(path.exists())
+
+    def test_ai_loading_wait_is_capped_by_python_and_reobserved(self):
+        class Driver:
+            def __init__(self):
+                self.captures = 0
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                self.captures += 1
+                return self_screen
+
+        self_screen = self.screen
+        loading = {"id": "loading", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text":
+                'LAB_DECISION: {"state":"loading","step_id":"step-1","evidence":"spinner","wait_seconds":9}'}]}]}
+        passed = {"id": "passed", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text":
+                'LAB_DECISION: {"state":"completed","step_id":"step-1","evidence":"result is visible"}\n'
+                "LAB_RESULT: PASSED：结果可见"}]}]}
+        limits = RunLimits(step_timeout_seconds=30,
+                           request_timeout_seconds=5, max_wait_seconds=2)
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.runner.time.sleep") as sleep:
+            client.return_value.request.side_effect = [loading, passed]
+            status, path = run(Config(), Driver(), "继续", "步骤一", limits=limits)
+            self.assertEqual(status, "passed")
+            sleep.assert_called_once_with(2)
+            report_data = json.loads(path.read_text(encoding="utf-8"))
+            wait_event = next(item for item in report_data["steps"] if item["event"] == "wait_scheduled")
+            self.assertEqual(wait_event["requested_seconds"], 9)
+            self.assertEqual(wait_event["wait_seconds"], 2)
+            self.assertEqual(report_data["stop_reason"], "completed")
+
+    def test_document_mismatch_is_recorded_and_recovery_can_complete(self):
+        class Driver:
+            def __init__(self):
+                self.actions = []
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                return self_screen
+            def action(self, window, action, screen):
+                self.actions.append(action)
+
+        self_screen = self.screen
+        driver = Driver()
+        mismatch = {"id": "mismatch", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text":
+                'LAB_DECISION: {"state":"document_mismatch","step_id":"exercise-1.step-2",'
+                '"evidence":"页面显示超时","document_issue":{"category":"missing_step",'
+                '"expected":"成功提示","observed":"超时页面","suggested_correction":"增加等待后重试说明"},'
+                '"confidence":"high"}'}]}]}
+        recovery = {"id": "recovery", "status": "in_progress", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text":
+                'LAB_DECISION: {"state":"recovering","step_id":"exercise-1.step-2","evidence":"按错误提示恢复"}'}]},
+            {"type": "computer_call", "call_id": "recover", "actions": [
+                {"type": "click", "x": 2, "y": 2}]}]}
+        passed = {"id": "passed", "status": "completed", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text":
+                'LAB_DECISION: {"state":"completed","step_id":"exercise-1.step-2","evidence":"成功提示可见"}\n'
+                "LAB_RESULT: PASSED：恢复后结果可见"}]}]}
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            client.return_value.request.side_effect = [mismatch, recovery, passed]
+            status, path = run(Config(), driver, "检查步骤", "点击后应出现成功提示", save_screenshots=True)
+            self.assertEqual(status, "passed")
+            self.assertEqual(len(driver.actions), 1)
+            report_data = json.loads(path.read_text(encoding="utf-8"))
+            audit = report_data["document_audit"]
+            self.assertEqual(audit["status"], "issues_found")
+            self.assertEqual(audit["findings"][0]["category"], "missing_step")
+            self.assertEqual(audit["findings"][0]["suggested_correction"], "增加等待后重试说明")
+            self.assertEqual(audit["findings"][0]["screenshot"], "screenshots/screen-000.png")
+            self.assertNotIn("document correction", report_data)
+
+    def test_repeated_actions_stop_at_python_action_budget(self):
+        class Driver:
+            def __init__(self):
+                self.actions = []
+            def select(self, title):
+                return self_screen.window
+            def focus(self, window):
+                pass
+            def capture(self, window):
+                return self_screen
+            def action(self, window, action, screen):
+                self.actions.append(action)
+
+        self_screen = self.screen
+        driver = Driver()
+        action = {"id": "action", "status": "in_progress", "output": [
+            {"type": "computer_call", "call_id": "click", "actions": [
+                {"type": "click", "x": 2, "y": 2}]}]}
+        limits = RunLimits(step_timeout_seconds=30,
+                           request_timeout_seconds=5, max_actions=1)
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            client.return_value.request.return_value = action
+            status, path = run(Config(), driver, "继续", "步骤一", limits=limits)
+            self.assertEqual(status, "blocked")
+            self.assertEqual(len(driver.actions), 1)
+            report_data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(report_data["stop_reason"], "budget_exhausted")
 
     def test_long_experiment_continues_until_explicit_result(self):
         class Driver:
@@ -373,7 +915,7 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(client.return_value.request.call_count, 69)
             followup = client.return_value.request.call_args_list[-2].args[0]
             self.assertEqual(followup["previous_response_id"], "response-progress")
-            self.assertIn("实验没有轮次上限", followup["instructions"])
+            self.assertIn("实验不设总时限", followup["instructions"])
             self.assertEqual([item["type"] for item in followup["input"][0]["content"]], ["input_text"])
             screenshot_output = client.return_value.request.call_args.args[0]
             self.assertEqual(screenshot_output["previous_response_id"], "response-screenshot")
@@ -397,7 +939,7 @@ class ProtocolTests(unittest.TestCase):
         driver = Driver()
         state = {"images": 0, "max_images": 0, "calls": 0, "summaries": 0, "starts": []}
 
-        def request(payload):
+        def request(payload, timeout=None):
             if "previous_response_id" not in payload:
                 state["images"] = 1
                 state["starts"].append(payload)
@@ -589,6 +1131,96 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(status, "blocked")
             self.assertEqual(client.return_value.request.call_count, 7)
 
+    def test_blocked_decision_preserves_final_recovery_note(self):
+        driver = SimpleNamespace(select=lambda title: self.window, focus=lambda window: None,
+                                 capture=lambda window: self.screen)
+        response = {"id": "blocked", "output_text":
+                    'LAB_DECISION: {"state":"blocked","step_id":"login","evidence":"input unavailable"}\n'
+                    'LAB_RECOVERY_NOTE: checked visible controls\nLAB_RESULT: BLOCKED'}
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            client.return_value.request.return_value = response
+            status, path = run(Config(), driver, "task", "document",
+                               limits=RunLimits(max_step_retries=0))
+            self.assertEqual(status, "blocked")
+            notes = [event for event in json.loads(path.read_text(encoding="utf-8"))["steps"]
+                     if event.get("event") == "recovery_note"]
+            self.assertEqual([note["note"] for note in notes], ["checked visible controls"])
+
+    def test_generic_recovery_keeps_findings_and_continues_document_steps(self):
+        for category, expected, observed, correction in (
+            ("stale_instruction", "open documented file", "renamed file visible", "update file reference"),
+            ("stale_instruction", "select documented menu", "new menu location visible", "update navigation"),
+            ("missing_step", "start application", "setup prerequisite missing", "add setup step"),
+        ):
+            with self.subTest(category=category, observed=observed):
+                actions = []
+                driver = SimpleNamespace(select=lambda title: self.window, focus=lambda window: None,
+                                         capture=lambda window: self.screen,
+                                         action=lambda window, action, screen: actions.append(action))
+                mismatch = {"id": "mismatch", "output_text": "LAB_DECISION: " + json.dumps({
+                    "state": "document_mismatch", "step_id": "audit-step", "evidence": observed,
+                    "document_issue": {"category": category, "expected": expected, "observed": observed,
+                                       "suggested_correction": correction}})}
+                blocked = {"id": "blocked", "output_text":
+                           'LAB_DECISION: {"state":"blocked","step_id":"audit-step","evidence":"original action unavailable"}\n'
+                           'LAB_RESULT: BLOCKED'}
+                recovery = {"id": "recovery", "output": [
+                    {"type": "message", "content": [{"type": "output_text", "text":
+                        'LAB_DECISION: {"state":"recovering","step_id":"audit-step","evidence":"alternative verified"}\n'
+                        'LAB_RECOVERY_NOTE: ' + correction}]},
+                    {"type": "computer_call", "call_id": "repair", "actions": [
+                        {"type": "click", "x": 2, "y": 2}]}]}
+                verified = {"id": "verified", "output": [
+                    {"type": "message", "content": [{"type": "output_text", "text":
+                        'LAB_DECISION: {"state":"step_passed","step_id":"audit-step","evidence":"repair result visible"}'}]},
+                    {"type": "computer_call", "call_id": "next", "actions": [
+                        {"type": "click", "x": 1, "y": 1}]}]}
+                passed = {"id": "done", "output_text":
+                          'LAB_DECISION: {"state":"completed","step_id":"next-step","evidence":"next result verified"}\n'
+                          'LAB_RESULT: PASSED'}
+                with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+                     patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+                    client.return_value.request.side_effect = [
+                        mismatch, blocked, screenshot_call("refresh"), recovery, verified, passed]
+                    status, path = run(Config(), driver, "audit", expected)
+                    self.assertEqual(status, "passed")
+                    self.assertEqual([(a["x"], a["y"]) for a in actions], [(2, 2), (1, 1)])
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    self.assertEqual(data["document_audit"]["status"], "issues_found")
+                    self.assertEqual(data["document_audit"]["findings"][0]["observed"], observed)
+                    self.assertEqual(data["document_audit"]["findings"][0]["suggested_correction"], correction)
+                    self.assertEqual(len([e for e in data["steps"] if e.get("event") == "retry"]), 1)
+                    self.assertTrue(any(e.get("event") == "recovery_note" and e["note"] == correction
+                                        for e in data["steps"]))
+
+    def test_structured_blocked_recovery_stops_at_step_limit(self):
+        driver = SimpleNamespace(select=lambda title: self.window, focus=lambda window: None,
+                                 capture=lambda window: self.screen)
+        blocked = {"id": "blocked", "output_text":
+                   'LAB_DECISION: {"state":"blocked","step_id":"step-1","evidence":"prerequisite missing"}'}
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            client.return_value.request.side_effect = [blocked, screenshot_call("refresh"), blocked]
+            status, path = run(Config(), driver, "audit", "document",
+                               limits=RunLimits(max_step_retries=1))
+            self.assertEqual(status, "blocked")
+            self.assertEqual(client.return_value.request.call_count, 3)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["stop_reason"], "budget_exhausted")
+
+    def test_read_only_blocked_decision_does_not_request_file_repair(self):
+        driver = SimpleNamespace(select=lambda title: self.window, focus=lambda window: None,
+                                 capture=lambda window: self.screen)
+        blocked = {"id": "blocked", "output_text":
+                   'LAB_DECISION: {"state":"blocked","step_id":"audit-step","evidence":"prerequisite missing"}'}
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            client.return_value.request.return_value = blocked
+            status, path = run(Config(), driver, "audit", "document", read_only=True)
+            self.assertEqual(status, "blocked")
+            self.assertEqual(client.return_value.request.call_count, 1)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["stop_reason"], "unable_to_continue")
+
     def test_failed_step_is_retried_three_times_with_current_screenshot(self):
         class Driver:
             def __init__(self):
@@ -703,18 +1335,20 @@ class ProtocolTests(unittest.TestCase):
              patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
              patch("lab_runner.runner.time.sleep"):
             responses = iter([failure, screenshot_call("refresh"), note, action, passed])
-            def request(payload):
+            def request(payload, timeout=None):
                 if state["journal"] is None:
                     run_dir = next((Path(temp) / "runs").iterdir())
                     state["journal"] = run_dir / "events.jsonl"
                     self.assertTrue(state["journal"].exists())
-                    self.assertTrue((run_dir / "screen-000.png").exists())
+                    self.assertTrue((run_dir / "screenshots" / "screen-000.png").exists())
                 if payload.get("previous_response_id") == "plan":
-                    self.assertEqual(events()[-2]["event"], "recovery_note")
+                    self.assertEqual(events()[-3]["event"], "recovery_note")
                     self.assertIn("执行", payload["input"][0]["content"][0]["text"])
                 if payload.get("previous_response_id") == "action":
-                    self.assertEqual(events()[-1]["event"], "action_executed")
-                    self.assertTrue((state["journal"].parent / "screen-002.png").exists())
+                    self.assertEqual(events()[-3]["event"], "action_executed")
+                    self.assertEqual(events()[-2]["event"], "screenshot_captured")
+                    self.assertEqual(events()[-1]["event"], "model_request_started")
+                    self.assertTrue((state["journal"].parent / "screenshots" / "screen-002.png").exists())
                 return next(responses)
             client.return_value.request.side_effect = request
             status, path = run(Config(), Driver(), "继续", "实验文档", save_screenshots=True)
@@ -722,7 +1356,12 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(len(state["actions"]), 1)
             self.assertEqual(state["journal"].parent, path.parent)
             self.assertNotIn("secret-test-only", state["journal"].read_text(encoding="utf-8"))
-            self.assertEqual(len(json.loads(path.read_text(encoding="utf-8"))["screenshots"]), 3)
+            screenshot_names = json.loads(path.read_text(encoding="utf-8"))["screenshots"]
+            self.assertEqual(len(screenshot_names), 3)
+            self.assertFalse(list(path.parent.glob("*.png")))
+            for name in screenshot_names:
+                self.assertTrue(name.startswith("screenshots/"))
+                self.assertTrue((path.parent / name).is_file())
             action_events = [event for event in events() if event.get("event") == "action_executed"]
             self.assertEqual(action_events[0]["recovery_attempt"], 1)
 
@@ -753,7 +1392,7 @@ class ProtocolTests(unittest.TestCase):
             status, path = run(Config(), Driver(), "继续", "实验文档")
             self.assertEqual(status, "passed")
             self.assertEqual(len(executed), 1)
-            self.assertIn("不要等到宣布失败", client.return_value.request.call_args_list[0].args[0]["instructions"])
+            self.assertIn("文档偏差", client.return_value.request.call_args_list[0].args[0]["instructions"])
             events = json.loads(path.read_text(encoding="utf-8"))["steps"]
             self.assertTrue(any(event.get("event") == "recovery_note" for event in events))
 
@@ -863,6 +1502,48 @@ class ProtocolTests(unittest.TestCase):
             self.assertIn("连续", result["output"])
             self.assertIn("没有可执行动作", result["output"])
 
+    def test_distinct_verified_steps_without_actions_are_progress_after_finding(self):
+        for decision in ({"state": "step_passed", "step_id": "step"},
+                         {"state": "step_passed", "evidence": "visible"}):
+            with self.subTest(decision=decision), self.assertRaises(ValueError):
+                parse_decision("LAB_DECISION: " + json.dumps(decision))
+        driver = SimpleNamespace(select=lambda title: self.window, focus=lambda window: None,
+                                 capture=lambda window: self.screen)
+        responses = [{"id": "finding", "output_text": "LAB_DECISION: " + json.dumps({
+            "state": "document_mismatch", "step_id": "login-layout", "evidence": "new sign in label",
+            "document_issue": {"category": "stale_instruction", "expected": "old label",
+                               "observed": "new label", "suggested_correction": "update label"}})}]
+        for index in range(4):
+            responses.append({"id": f"verified-{index}", "output_text": "LAB_DECISION: " + json.dumps({
+                "state": "step_passed", "step_id": f"verify-{index}", "evidence": "result visible"})})
+        responses.append({"id": "done", "output_text":
+                          'LAB_DECISION: {"state":"completed","step_id":"verify-3","evidence":"all steps verified"}\n'
+                          'LAB_RESULT: PASSED'})
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            client.return_value.request.side_effect = responses
+            status, path = run(Config(), driver, "task", "document")
+            self.assertEqual(status, "passed")
+            self.assertEqual(client.return_value.request.call_count, 6)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(data["document_audit"]["status"], "issues_found")
+            self.assertEqual(len([e for e in data["steps"] if e.get("event") == "recovery_plan_waiting"]), 1)
+            self.assertEqual(data["action_count"], 0)
+
+    def test_repeated_verified_step_does_not_reset_no_progress_limit(self):
+        driver = SimpleNamespace(select=lambda title: self.window, focus=lambda window: None,
+                                 capture=lambda window: self.screen)
+        response = {"id": "same", "output_text":
+                    'LAB_DECISION: {"state":"step_passed","step_id":"same-step","evidence":"same result visible"}'}
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            client.return_value.request.return_value = response
+            status, path = run(Config(), driver, "task", "document")
+            self.assertEqual(status, "blocked")
+            self.assertEqual(client.return_value.request.call_count, 5)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(len([e for e in data["steps"] if e.get("event") == "step_verified"]), 1)
+
     def test_executed_action_resets_no_progress_counter(self):
         class Driver:
             def select(self, title):
@@ -878,7 +1559,7 @@ class ProtocolTests(unittest.TestCase):
         progress = {"id": "progress", "status": "completed", "output": [
             {"type": "message", "content": [{"type": "output_text", "text": "正在检查"}]}]}
         wait = {"id": "wait", "status": "in_progress", "output": [
-            {"type": "computer_call", "call_id": "wait-call", "actions": [{"type": "wait"}]}]}
+            {"type": "computer_call", "call_id": "wait-call", "actions": [{"type": "wait", "duration": 15}]}]}
         passed = {"id": "passed", "status": "completed", "output": [
             {"type": "message", "content": [{"type": "output_text", "text": "LAB_RESULT: PASSED：实验完成"}]}]}
         responses = [progress, screenshot_call("one"), progress, screenshot_call("two"),
@@ -937,7 +1618,7 @@ class ProtocolTests(unittest.TestCase):
             {"type": "message", "content": [{"type": "output_text",
                 "text": "LAB_STEP_ID: signin-1\nLAB_RESULT: FAILED：密码错误"}]}]}
         action = {"id": "action", "status": "in_progress", "output": [
-            {"type": "computer_call", "call_id": "call-1", "actions": [{"type": "wait"}]}]}
+            {"type": "computer_call", "call_id": "call-1", "actions": [{"type": "wait", "duration": 15}]}]}
         with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
              patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
             client.return_value.request.side_effect = [

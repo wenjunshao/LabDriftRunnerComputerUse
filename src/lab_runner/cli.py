@@ -6,7 +6,8 @@ from pathlib import Path
 from .config import Config, DEFAULT_PROMPT, add_experiment, experiments, redact_url
 from .documents import read
 from .foundry import FoundryClient
-from .runner import demo, run
+from .runner import RunLimits, demo, run
+from .runtime import MAX_WAIT_SECONDS
 from .windows import WindowsDriver
 
 
@@ -45,6 +46,13 @@ def parser() -> argparse.ArgumentParser:
     live.add_argument("--confirm-each", action="store_true", help="每个动作均需终端确认")
     live.add_argument("--save-screenshots", action="store_true", help="明确允许保存原始截图")
     live.add_argument("--redact-top", type=int, default=110, help="遮住浏览器顶部像素以隐藏地址栏；0 为不遮挡")
+    live.add_argument("--step-timeout-seconds", type=float, default=900, help="单步骤时限")
+    live.add_argument("--request-timeout-seconds", type=float, default=120, help="单次 Foundry 请求时限")
+    live.add_argument("--max-wait-seconds", type=float, default=MAX_WAIT_SECONDS, help="AI 单次等待上限，最大 120 秒；不是固定等待")
+    live.add_argument("--max-actions", type=int, default=500, help="单次实验操作动作上限（不含等待/截图）")
+    live.add_argument("--max-actions-per-step", type=int, default=100, help="单步骤操作动作上限（不含等待/截图）")
+    live.add_argument("--max-step-retries", type=int, default=3, help="每步骤恢复次数上限")
+    live.add_argument("--max-empty-refreshes", type=int, default=3, help="无动作/无结论的连续刷新上限")
     offline = subs.add_parser("demo", help="离线演示；打开自带页面并真实点击，不调用 Foundry")
     offline.add_argument("--save-screenshots", action="store_true")
     gateway = subs.add_parser("gateway", help="在支持 Managed Identity 的 Azure 计算资源上运行网关")
@@ -144,9 +152,18 @@ def main(argv: list[str] | None = None) -> int:
                 doc = args.doc_text if not args.doc and not item.get("doc") else doc + "\n\n" + args.doc_text
             if url:
                 print(f"实验页面：{redact_url(url)}")
+            limits = RunLimits(
+                step_timeout_seconds=args.step_timeout_seconds,
+                request_timeout_seconds=args.request_timeout_seconds,
+                max_wait_seconds=args.max_wait_seconds,
+                max_actions=args.max_actions,
+                max_actions_per_step=args.max_actions_per_step,
+                max_step_retries=args.max_step_retries,
+                max_empty_refreshes=args.max_empty_refreshes,
+            )
             status, path = run(config(args), driver, prompt, doc, args.name, args.window or item.get("title"),
                                url, read_only=args.read_only, confirm_each=args.confirm_each,
-                               save_screenshots=args.save_screenshots)
+                               save_screenshots=args.save_screenshots, limits=limits)
             print(f"{status}；报告：{path}")
             if status != "passed":
                 data = json.loads(path.read_text(encoding="utf-8"))

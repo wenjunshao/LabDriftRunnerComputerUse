@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import shutil
 from typing import Any
@@ -71,12 +72,14 @@ class FoundryClient:
             if not config.gateway.startswith("https://") and not config.gateway.startswith("http://127.0.0.1:"):
                 raise FoundryError("网关必须使用 HTTPS；只有本机测试允许 HTTP")
 
-    def request(self, payload: dict) -> dict:
+    def request(self, payload: dict, timeout: float = 120) -> dict:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+            raise FoundryError("Foundry 请求超时必须是有限正数")
         if self.config.gateway:
-            return self.gateway_request(payload)
-        return self.direct_request(payload)
+            return self.gateway_request(payload, timeout)
+        return self.direct_request(payload, timeout)
 
-    def direct_request(self, payload: dict) -> dict:
+    def direct_request(self, payload: dict, timeout: float) -> dict:
         try:
             from azure.ai.projects import AIProjectClient
             from azure.core.exceptions import AzureError
@@ -88,18 +91,19 @@ class FoundryClient:
             credential = _credential(self.config)
             if "/api/projects/" in urlsplit(self.config.endpoint).path:
                 with AIProjectClient(endpoint=self.config.endpoint, credential=credential) as project:
-                    with project.get_openai_client() as client:
+                    with project.get_openai_client(timeout=timeout, max_retries=0) as client:
                         return _plain(client.responses.create(**payload))
             base_url, query = endpoint_options(self.config.endpoint)
             token = get_bearer_token_provider(credential, "https://ai.azure.com/.default")
-            with OpenAI(api_key=token, base_url=base_url, default_query=query) as client:
+            with OpenAI(api_key=token, base_url=base_url, default_query=query,
+                        timeout=timeout, max_retries=0) as client:
                 return _plain(client.responses.create(**payload))
         except (AzureError, OpenAIError, ValueError, RuntimeError) as exc:
             if isinstance(exc, FoundryError):
                 raise
             raise FoundryError(f"Foundry 请求失败：{type(exc).__name__}: {exc}") from exc
 
-    def gateway_request(self, payload: dict) -> dict:
+    def gateway_request(self, payload: dict, timeout: float = 120) -> dict:
         request = Request(
             self.config.gateway.rstrip("/") + "/responses",
             data=json.dumps(payload, ensure_ascii=False).encode(),
@@ -107,7 +111,7 @@ class FoundryClient:
             method="POST",
         )
         try:
-            with urlopen(request, timeout=120) as response:
+            with urlopen(request, timeout=timeout) as response:
                 return json.loads(response.read())
         except HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
