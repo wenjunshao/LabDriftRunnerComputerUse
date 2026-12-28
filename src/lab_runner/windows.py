@@ -8,6 +8,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+class FocusLost(RuntimeError):
+    def __init__(self, message: str, *, foreground_hwnd: int | None = None):
+        super().__init__(message)
+        self.foreground_hwnd = foreground_hwnd
+
+
 @dataclass
 class Window:
     hwnd: int
@@ -57,6 +63,9 @@ class WindowsDriver:
         for name, args, result in (
             ("EnumWindows", [ctypes.c_void_p, wintypes.LPARAM], wintypes.BOOL),
             ("GetWindowTextW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
+            ("GetClassNameW", [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int], ctypes.c_int),
+            ("GetWindow", [wintypes.HWND, wintypes.UINT], wintypes.HWND),
+            ("IsWindow", [wintypes.HWND], wintypes.BOOL),
             ("IsWindowVisible", [wintypes.HWND], wintypes.BOOL),
             ("IsIconic", [wintypes.HWND], wintypes.BOOL),
             ("GetWindowThreadProcessId", [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)], wintypes.DWORD),
@@ -102,7 +111,30 @@ class WindowsDriver:
         ):
             getattr(g, name).argtypes, getattr(g, name).restype = args, result
 
-    def windows(self) -> list[Window]:
+    def process_name(self, pid: int) -> str:
+        process = self.kernel.OpenProcess(0x1000, False, pid)
+        if not process:
+            return ""
+        try:
+            name = ctypes.create_unicode_buffer(1024)
+            size = wintypes.DWORD(len(name))
+            if self.kernel.QueryFullProcessImageNameW(process, 0, name, ctypes.byref(size)):
+                return Path(name.value).name.lower()
+            return ""
+        finally:
+            self.kernel.CloseHandle(process)
+
+    def describe_window(self, hwnd: int | None) -> dict:
+        if not hwnd or not self.user.IsWindow(hwnd):
+            return {}
+        pid = wintypes.DWORD()
+        self.user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        window_class = ctypes.create_unicode_buffer(256)
+        self.user.GetClassNameW(hwnd, window_class, len(window_class))
+        return {"pid": pid.value, "process": self.process_name(pid.value),
+                "class": window_class.value, "owner_hwnd": self.user.GetWindow(hwnd, 4) or 0}  # GW_OWNER
+
+    def windows(self, *, process_id: int | None = None) -> list[Window]:
         result = []
 
         @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -115,18 +147,11 @@ class WindowsDriver:
                 return True
             pid = wintypes.DWORD()
             self.user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            process = self.kernel.OpenProcess(0x1000, False, pid.value)
-            if not process:
+            if process_id is not None and pid.value != process_id:
                 return True
-            try:
-                name = ctypes.create_unicode_buffer(1024)
-                size = wintypes.DWORD(len(name))
-                if self.kernel.QueryFullProcessImageNameW(process, 0, name, ctypes.byref(size)):
-                    executable = Path(name.value).name.lower()
-                    if executable in self.browsers:
-                        result.append(Window(hwnd, title.value, executable))
-            finally:
-                self.kernel.CloseHandle(process)
+            executable = self.process_name(pid.value)
+            if executable in self.browsers:
+                result.append(Window(hwnd, title.value, executable))
             return True
 
         if not self.user.EnumWindows(enum, 0):
@@ -152,6 +177,9 @@ class WindowsDriver:
         foreground = self.user.GetForegroundWindow()
         return next((window for window in self.windows() if window.hwnd == foreground), None)
 
+    def maximize(self, window: Window):
+        self.user.ShowWindow(window.hwnd, 3)  # SW_MAXIMIZE
+
     def focus(self, window: Window):
         if self.user.IsIconic(window.hwnd):
             self.user.ShowWindow(window.hwnd, 9)
@@ -167,7 +195,13 @@ class WindowsDriver:
             raise RuntimeError("无法读取浏览器窗口边界")
         return rect.left, rect.top, rect.right, rect.bottom
 
+    def require_foreground(self, window: Window):
+        foreground = self.user.GetForegroundWindow()
+        if foreground != window.hwnd:
+            raise FocusLost("目标浏览器已失焦；已停止动作", foreground_hwnd=foreground or 0)
+
     def capture(self, window: Window) -> Screen:
+        self.require_foreground(window)
         left, top, right, bottom = self.rect(window)
         width, height = right - left, bottom - top
         if width <= 0 or height <= 0:
@@ -187,6 +221,7 @@ class WindowsDriver:
             buffer = ctypes.create_string_buffer(stride * height)
             if not self.gdi.GetDIBits(memory, bitmap, 0, height, buffer, ctypes.byref(header), 0):
                 raise ctypes.WinError(ctypes.get_last_error())
+            self.require_foreground(window)
             pixels = buffer.raw
             safe_top = min(max(0, self.redact_top), height)
             if safe_top:
@@ -199,13 +234,13 @@ class WindowsDriver:
             self.user.ReleaseDC(0, screen)
 
     def action(self, window: Window, action: dict, screen: Screen):
-        if self.user.GetForegroundWindow() != window.hwnd:
-            raise RuntimeError("目标浏览器已失焦；已停止动作")
         kind = action.get("type")
-        if kind in {"screenshot", "wait"}:
-            if kind == "wait":
-                time.sleep(min(float(action.get("duration", 1)), 20))
+        if kind == "wait":
+            time.sleep(min(float(action.get("duration", 1)), 20))
             return
+        if kind == "screenshot":
+            return
+        self.require_foreground(window)
         if kind == "type":
             self.type_text(action.get("text", ""))
             return
