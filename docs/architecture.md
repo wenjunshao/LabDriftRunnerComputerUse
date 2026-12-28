@@ -106,9 +106,7 @@ AI 可决定下一次等待多久；Python 取 AI 建议、单次上限和步骤
 
 ## 6. 身份与 Foundry
 
-Foundry 使用 Responses API 的 Computer Use 工具。本地 Windows 可使用 Azure CLI 用户身份；Azure 主机上的直接调用或可选网关可使用 Managed Identity。项目不要求 API Key、客户端密钥或服务主体密钥。已有 Agent 仅通过显式指定现有项目端点引用，不自动创建或修改 Agent。
-
-Azure 网关只转发模型请求；桌面截图和鼠标/键盘操作仍由本地 Windows 驱动执行。网关不是本地状态或桌面控制的替代方案。
+Foundry 使用 Responses API 的 Computer Use 工具。本地 Windows 可使用 Azure CLI 用户身份；Azure 主机上的直接调用可使用 Managed Identity。项目不要求 API Key、客户端密钥或服务主体密钥。已有 Agent 仅通过显式指定现有项目端点引用，不自动创建或修改 Agent。
 
 ## 7. 验证范围
 

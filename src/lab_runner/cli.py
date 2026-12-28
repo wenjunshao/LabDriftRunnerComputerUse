@@ -6,7 +6,7 @@ from pathlib import Path
 from .config import Config, DEFAULT_PROMPT, add_experiment, experiments, redact_url
 from .documents import read
 from .foundry import FoundryClient
-from .runner import RunLimits, demo, run
+from .runner import RunLimits, run
 from .runtime import MAX_WAIT_SECONDS
 from .windows import WindowsDriver
 
@@ -41,7 +41,6 @@ def parser() -> argparse.ArgumentParser:
     live.add_argument("--model", "--deployment", dest="model", help="实际 Foundry 模型部署名")
     live.add_argument("--agent", help="可选：使用已存在的 Foundry Agent，不会创建 Agent")
     live.add_argument("--auth", choices=["auto", "cli", "managed-identity"], help="auto：本机 Azure CLI，Azure 主机 Managed Identity")
-    live.add_argument("--gateway", help="Azure 托管的网关 URL")
     live.add_argument("--read-only", action="store_true", help="只允许截图和等待")
     live.add_argument("--confirm-each", action="store_true", help="每个动作均需终端确认")
     live.add_argument("--save-screenshots", action="store_true", help="明确允许保存原始截图")
@@ -53,11 +52,6 @@ def parser() -> argparse.ArgumentParser:
     live.add_argument("--max-actions-per-step", type=int, default=100, help="单步骤操作动作上限（不含等待/截图）")
     live.add_argument("--max-step-retries", type=int, default=3, help="每步骤恢复次数上限")
     live.add_argument("--max-empty-refreshes", type=int, default=3, help="无动作/无结论的连续刷新上限")
-    offline = subs.add_parser("demo", help="离线演示；打开自带页面并真实点击，不调用 Foundry")
-    offline.add_argument("--save-screenshots", action="store_true")
-    gateway = subs.add_parser("gateway", help="在支持 Managed Identity 的 Azure 计算资源上运行网关")
-    gateway.add_argument("--host", default="127.0.0.1")
-    gateway.add_argument("--port", type=int, default=8765)
     return root
 
 
@@ -68,8 +62,6 @@ def config(args) -> Config:
         model=getattr(args, "model", None) or current.model,
         agent=getattr(args, "agent", None) or current.agent,
         client_id=current.client_id,
-        gateway=getattr(args, "gateway", None) or current.gateway,
-        gateway_token=current.gateway_token,
         auth=getattr(args, "auth", None) or current.auth,
     )
 
@@ -106,10 +98,6 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "doctor":
             print(FoundryClient(config(args)).identity_check())
             return 0
-        if args.command == "gateway":
-            from .gateway import serve
-            serve(config(args), args.host, args.port)
-            return 0
         driver = WindowsDriver(getattr(args, "redact_top", 110))
         if args.command == "windows":
             windows = driver.windows()
@@ -125,10 +113,6 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.output).write_bytes(screen.png)
             print(f"已保存 {args.output} ({screen.width}x{screen.height})")
             return 0
-        if args.command == "demo":
-            status, path = demo(driver, args.save_screenshots)
-            print(f"离线演示（未调用 Foundry）：{status}；报告：{path}")
-            return 0 if status == "passed" else 1
         if args.command == "run":
             if args.name.startswith(("https://", "http://")):
                 if args.url and args.url != args.name:
@@ -140,10 +124,6 @@ def main(argv: list[str] | None = None) -> int:
             prompt = args.prompt or item.get("prompt") or (DEFAULT_PROMPT if url else None)
             if not prompt:
                 raise ValueError("请提供实验 URL、--prompt 或已配置实验名")
-            if args.name == "demo" and not args.prompt and not args.url:
-                status, path = demo(driver, args.save_screenshots)
-                print(f"离线演示（未调用 Foundry）：{status}；报告：{path}")
-                return 0 if status == "passed" else 1
             documents = args.doc or item.get("doc", ["screen"])
             if isinstance(documents, str):
                 documents = [documents]

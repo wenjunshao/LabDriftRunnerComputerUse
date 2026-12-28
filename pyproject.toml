@@ -23,8 +23,5 @@ lab = "lab_runner.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
-[tool.setuptools.package-data]
-lab_runner = ["demo.html"]
-
 [tool.setuptools.data-files]
 "share/lab_runner/skills/experiment-auditor" = ["skills/experiment-auditor/SKILL.md"]

@@ -1,4 +1,6 @@
 import base64
+import contextlib
+import io
 import json
 import os
 import tempfile
@@ -13,7 +15,7 @@ from lab_runner.config import Config, DEFAULT_ENDPOINT, DEFAULT_PROMPT, add_expe
 from lab_runner.decisions import parse_decision
 from lab_runner.documents import read
 from lab_runner.foundry import FoundryClient, FoundryError, _credential, endpoint_options, request_payload, response_parts
-from lab_runner.runner import RunLimits, actions_for, final_status, report, run, select_window, validate
+from lab_runner.runner import RunLimits, actions_for, final_status, run, select_window, validate
 from lab_runner.runtime import RunBudget, RunJournal, RunLimitExceeded
 from lab_runner.skills import load
 from lab_runner.windows import Screen, Window, WindowsDriver, png
@@ -28,7 +30,7 @@ class ProtocolTests(unittest.TestCase):
     def setUp(self):
         self.window = Window(1, "Lab Drift Demo", "msedge.exe")
         pixels = bytes(4 * 4 * 3)
-        self.screen = Screen(4, 4, pixels, png(4, 4, 12, pixels), self.window)
+        self.screen = Screen(4, 4, png(4, 4, 12, pixels), self.window)
 
     def test_native_request_and_followup(self):
         config = Config()
@@ -55,6 +57,11 @@ class ProtocolTests(unittest.TestCase):
         self.assertIn("右侧", DEFAULT_PROMPT)
         self.assertIn("Next", DEFAULT_PROMPT)
         self.assertIn("左侧", DEFAULT_PROMPT)
+
+    def test_removed_cli_features_are_not_accepted(self):
+        for args in (["demo"], ["gateway"], ["run", "--gateway", "https://example.test"]):
+            with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parser().parse_args(args)
 
     def test_url_selects_changed_or_foreground_browser(self):
         old = Window(1, "old", "msedge.exe")
@@ -92,8 +99,6 @@ class ProtocolTests(unittest.TestCase):
         with patch("azure.identity.ManagedIdentityCredential") as credential:
             _credential(Config(client_id="user-assigned", auth="managed-identity"))
             credential.assert_called_once_with(client_id="user-assigned")
-        with self.assertRaises(FoundryError):
-            FoundryClient(Config(gateway="https://example.test"))
 
     def test_local_azure_cli_identity(self):
         with patch("lab_runner.foundry.shutil.which", return_value="az"), patch("azure.identity.AzureCliCredential") as credential:
@@ -372,16 +377,6 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(data["action_count"], 0)
             self.assertEqual(client.return_value.request.call_count, 2)
 
-    def test_standalone_report_saves_screenshots_in_subdirectory(self):
-        with tempfile.TemporaryDirectory() as temp, \
-             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
-            path = report("passed", "demo", [], save=True, screens=[self.screen])
-            data = json.loads(path.read_text(encoding="utf-8"))
-            self.assertEqual(data["screenshots"], ["screenshots/screen-000.png"])
-            self.assertEqual((path.parent / "screenshots" / "screen-000.png").read_bytes(),
-                             self.screen.png)
-            self.assertFalse((path.parent / "screen-000.png").exists())
-
     def test_run_budget_caps_waits_and_enforces_step_deadline(self):
         now = [10.0]
         limits = RunLimits(step_timeout_seconds=3,
@@ -554,13 +549,41 @@ class ProtocolTests(unittest.TestCase):
     def test_run_journal_keeps_event_history_and_atomic_state_snapshot(self):
         with tempfile.TemporaryDirectory() as temp:
             journal = RunJournal(Path(temp))
-            journal.record({"event": "action_started"})
-            journal.update_state(current_step_id="step-1", step_status="acting")
+            with patch.object(journal, "_write_state", wraps=journal._write_state) as write:
+                journal.record({"event": "action_started"},
+                               state_updates={"current_step_id": "step-1", "step_status": "acting"})
+                write.assert_called_once()
             self.assertEqual(json.loads(journal.path.read_text(encoding="utf-8").splitlines()[0])["sequence"], 1)
             state = json.loads(journal.state_path.read_text(encoding="utf-8"))
             self.assertEqual(state["current_step_id"], "step-1")
             self.assertEqual(state["last_event_sequence"], 1)
             self.assertFalse(journal.state_path.with_suffix(".tmp").exists())
+
+    def test_action_and_snapshot_are_persisted_before_execution(self):
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            def action(window, item, screen):
+                state_path = next((Path(temp) / "runs").glob("*/state.json"))
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+                events = [json.loads(line) for line in
+                          (state_path.parent / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(state["step_status"], "acting")
+                self.assertEqual(state["last_action"]["type"], "click")
+                self.assertEqual(events[-1]["event"], "action_started")
+                self.assertEqual(state["last_event_sequence"], events[-1]["sequence"])
+                raise RuntimeError("interrupted during action")
+
+            driver = SimpleNamespace(select=lambda title: self.window, focus=lambda window: None,
+                                     capture=lambda window: self.screen, action=action)
+            client.return_value.request.return_value = {"id": "action", "output": [
+                {"type": "computer_call", "call_id": "click", "actions": [
+                    {"type": "click", "x": 2, "y": 2}]}]}
+            status, path = run(Config(), driver, "task", "document")
+            self.assertEqual(status, "failed")
+            events = [json.loads(line) for line in
+                      (path.parent / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(any(event["event"] == "action_started" for event in events))
+            self.assertFalse(any(event["event"] == "action_executed" for event in events))
 
     def test_recoverable_key_error_is_sent_back_to_model(self):
         class Driver:
@@ -619,6 +642,13 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(experiments(path)["my-lab"]["url"], "https://example.test/lab")
             with self.assertRaises(ValueError):
                 add_experiment("my-lab", {}, path)
+
+    def test_local_experiments_work_without_shared_registry(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.assertEqual(experiments(root / "labs.json"), {})
+            add_experiment("demo", {"url": "https://example.test/lab"}, root / "labs.local.json")
+            self.assertIn("demo", experiments(root / "labs.json"))
 
     def test_experiment_auditor_skill_loaded(self):
         text = load()

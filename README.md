@@ -2,7 +2,7 @@
 
 基于 Azure Microsoft Foundry Computer Use 的 Python 实验文档审计项目。目标是：在隔离沙盒中严格按操作文档执行实验，以可见结果检查文档准确性；发现偏差时记录证据、尝试有限恢复，并给出文档修订建议。
 
-**当前状态：已实现可直接从终端启动的 Python CLI、真实 Windows 浏览器驱动、Foundry Computer Use 循环、离线演示及可选 Azure 网关。没有创建 Azure 资源。**
+**当前状态：已实现 Python CLI、Windows 浏览器驱动和 Foundry Computer Use 循环。没有创建 Azure 资源。**
 
 ## 直接从命令行运行
 
@@ -12,10 +12,9 @@
 python -m pip install -e .
 lab --help
 lab windows
-lab demo
 ```
 
-也可以不安装依赖直接启动离线演示：`.\lab.cmd demo` 或 `python lab.py demo`。真实 Foundry 模式需要安装项目依赖，并使用 Azure CLI 用户登录或 Azure 主机的 Managed Identity。
+运行需要使用 Azure CLI 用户登录或 Azure 主机的 Managed Identity。
 
 真实实验：只传 URL 即可。浏览器会打开或激活实验页面；模型读取右侧操作文档，按需点击 `Next` 翻页，并在左侧远程虚拟机执行。无需另传提示词或文档文件。
 
@@ -42,9 +41,7 @@ ASCII 文本使用普通按键事件输入，避免远程浏览器客户端忽�
 整个模型响应只能有一个 `LAB_DECISION`。重复或无效决策不会立即结束实验：运行器记录协议错误，不执行该响应的动作，用最新截图和本地已验证进度开启短会话重新判断。连续纠正次数使用 `--max-empty-refreshes`（默认 3）；仍受原有时间预算约束，纠正截图不消耗操作动作预算。纠正失败不计作文档偏差，超过上限才以 `protocol_error` 结束。
 
 
-当实际画面与文档不符时，模型应先输出偏差类别、文档预期、实际画面和候选修订；之后主动在沙盒内执行有限且有记录的修复，不限于只读诊断或建议。允许通过 VM 可见界面修复实验文件、配置和缺失前置条件，并核验结果后继续后续步骤。模型首次报告 `blocked` 不会直接结束正常运行，而是进入单步骤恢复流程；默认最多 3 次，`--read-only`、平台审批和硬性预算仍有效。原始审计文档不会被覆盖，恢复后的成功不代表原文档准确。
-
-恢复流程不针对特定实验、文件名或错误写死规则：先记录文档预期与实际画面差异，检查实际候选对象是否满足文档目的，再由 AI 选择并执行最小修复或补全前置条件。每次修复都记录实际对象、动作、证据和修订建议；核验成功后继续后续步骤，无效时根据新画面更换方案。不得编造缺失信息、把占位符当有效结果，或把未经核验的替代方案标为通过。
+当实际画面与文档不符时，模型记录偏差类别、预期、观察、截图证据和候选修订，检查实际候选对象是否满足文档目的，并主动通过 VM 可见界面尝试与实验相关的最小修复或补全前置条件。每次记录对象、动作和结果；核验成功后继续后续步骤，无效时根据新画面更换方案。不得编造缺失信息、把占位符当有效结果，或将未经核验的替代方案标为通过。首次报告 `blocked` 会进入单步骤恢复（默认最多 3 次），`--read-only`、平台审批和硬性预算仍有效。原始审计文档不会被覆盖，恢复后的成功不代表原文档准确。
 
 真实运行开始时会打印 `runs\<运行ID>\events.jsonl` 的位置；事件日志逐条记录模型请求、判断、动作、等待、截图证据、文档偏差和恢复。终端分别显示模型请求耗时（不含执行/等待）、动作执行耗时、AI 等待间隔、步骤开始/核验耗时和偏差建议。代理在 VM 内运行两分钟不等于模型请求耗时两分钟，需由多次等待和截图核验确认。`state.json` 是原子更新状态快照，保留 `document_steps` 和 `document_issues`；最终 `report.json` 的 `document_steps` 汇总文档步骤、最新状态、证据和截图，`document_audit.findings` 保留偏差。`timing` 分别汇总模型请求、实际动作执行和实际等待时间；通过 `events_file` 引用完整日志。动作执行不代表页面操作成功，需后续截图核实。启用 `--save-screenshots` 时，新截图统一保存在 `runs\<运行ID>\screenshots\`；默认只保存哈希，不创建截图目录。已有运行记录不自动迁移。
 
@@ -66,9 +63,7 @@ ASCII 文本使用普通按键事件输入，避免远程浏览器客户端忽�
 
 - 本地 Windows 默认使用当前 Azure CLI 登录身份（`az login`），不要求本机是 Azure VM，也不要求你手动提供密钥。运行 `lab doctor` 检查；若没有登录，先运行 `az login`，再重试。
 - Azure 主机自动使用 Managed Identity；也可用 `--auth managed-identity` 强制选择。需要显式本地用户身份时使用 `--auth cli`。不使用 API Key、客户端密钥或服务主体密钥。
-- 可选：在 Azure 上运行 `lab gateway --host 0.0.0.0 --port 8765`，网关固定使用 Managed Identity。网关设置 `LAB_GATEWAY_TOKEN`，本机使用同名环境变量及 `--gateway https://你的网关`；这个短期桥接凭据不用于 Foundry 授权。生产应使用 HTTPS 与受控网络。
-- 用户分配身份可设置 `AZURE_CLIENT_ID`；系统分配身份不设置。运行身份需要相应的 Foundry 权限；网关与本地桥接的认证是不同边界。
-- `lab demo` 不调用 Foundry：打开自带的本地双栏页面，用真实 Windows 鼠标点击按钮，并核验绿色成功标记。它是可在没有 Azure 身份时运行的演示，不冒充真实模型运行。
+- 用户分配身份可设置 `AZURE_CLIENT_ID`；系统分配身份不设置。运行身份需要相应的 Foundry 权限。
 
 报告保存在 `runs/`，可用 `lab report` 查看最近一次；状态为 `passed`、`failed`、`blocked` 或 `cancelled`。真实模式要求模型返回 `LAB_RESULT` 及可见证据，不能只说“完成”。`lab capture --window "标题" --output capture.png` 可只截图。命名实验保存在被 Git 忽略的 `labs.local.json`，其中的实验链接若含令牌不要提交。没有实际的实验链接或运行身份时，不会声称已操作用户实验。
 
@@ -76,7 +71,6 @@ ASCII 文本使用普通按键事件输入，避免远程浏览器客户端忽�
 
 | 文档 | 内容 |
 |---|---|
-| [开发计划](docs/development-plan.md) | 运行方式、技术栈、实施顺序、里程碑、验收与风险 |
 | [架构设计](docs/architecture.md) | 本地浏览器、远程 VM、Foundry、Managed Identity、状态和协议 |
 | [实验文档审计 Skill](skills/experiment-auditor/SKILL.md) | 视觉执行、偏差分类、恢复记录和修订建议 |
 
@@ -91,4 +85,4 @@ ASCII 文本使用普通按键事件输入，避免远程浏览器客户端忽�
 
 ## 运行形态
 
-本地 Windows 可直接使用 Azure CLI 登录身份；Azure 主机可使用 Managed Identity。可选网关也使用 Managed Identity，Windows 端不保存 Foundry 令牌。三种形态共用同一份实验配置、Skills 和驱动接口，详见[架构设计](docs/architecture.md)。
+本地 Windows 可使用 Azure CLI 登录身份；Azure 主机可使用 Managed Identity。两种形态共用实验配置、Skill 和驱动接口，详见[架构设计](docs/architecture.md)。

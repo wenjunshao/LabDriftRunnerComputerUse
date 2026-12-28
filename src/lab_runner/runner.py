@@ -138,18 +138,11 @@ def create_run_directory() -> Path:
     return run_dir
 
 
-def report(status: str, name: str, steps: list, output: str = "", save: bool = False,
-           screens: list | None = None, run_dir: Path | None = None,
-           screenshot_names: list[str] | None = None, *,
+def report(status: str, name: str, steps: list, output: str, run_dir: Path,
+           screenshot_names: list[str], *,
            stop_reason: str | None = None, document_audit: dict | None = None,
            elapsed_seconds: float | None = None, action_count: int | None = None,
            document_steps: list[dict] | None = None) -> Path:
-    if run_dir is None:
-        run_dir = create_run_directory()
-        if screens:
-            (run_dir / "screenshots").mkdir()
-        for index, screen in enumerate(screens or []):
-            (run_dir / "screenshots" / f"screen-{index:03}.png").write_bytes(screen.png)
     data = {
         "status": status,
         "stop_reason": stop_reason or ("completed" if status == "passed" else status),
@@ -162,17 +155,18 @@ def report(status: str, name: str, steps: list, output: str = "", save: bool = F
     if (run_dir / "events.jsonl").exists():
         data["events_file"] = "events.jsonl"
     requests = [step for step in steps if step.get("event") == "model_request_finished"]
+    model_seconds = round(sum(step["elapsed_seconds"] for step in requests), 3)
     if requests:
         data["model_requests"] = {
             "count": len(requests),
-            "elapsed_seconds": round(sum(step["elapsed_seconds"] for step in requests), 3),
+            "elapsed_seconds": model_seconds,
         }
     if document_audit is not None:
         data["document_audit"] = document_audit
     if document_steps is not None:
         data["document_steps"] = document_steps
     data["timing"] = {
-        "model_request_seconds": round(sum(step["elapsed_seconds"] for step in requests), 3),
+        "model_request_seconds": model_seconds,
         "action_execution_seconds": round(sum(step.get("elapsed_seconds", 0) for step in steps
                                                if step.get("event") == "action_executed"
                                                and step.get("action", {}).get("type") not in {"wait", "screenshot"}), 3),
@@ -185,9 +179,8 @@ def report(status: str, name: str, steps: list, output: str = "", save: bool = F
         data["elapsed_seconds"] = round(elapsed_seconds, 3)
     if action_count is not None:
         data["action_count"] = action_count
-    if save and (screens or screenshot_names):
-        data["screenshots"] = screenshot_names if screenshot_names is not None else [
-            f"screenshots/screen-{index:03}.png" for index in range(len(screens or []))]
+    if screenshot_names:
+        data["screenshots"] = screenshot_names
     path = run_dir / "report.json"
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
@@ -271,8 +264,8 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                 **last_screenshot})
         return image
 
-    def update_state(step_status: str, **extra) -> None:
-        journal.update_state(
+    def state_values(step_status: str, **extra) -> dict:
+        return dict(
             run_status="running",
             current_page=current_page,
             current_step_id=current_step_id,
@@ -284,6 +277,20 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
             document_steps=list(document_steps.values()),
             **extra,
         )
+
+    def update_state(step_status: str, **extra) -> None:
+        journal.update_state(**state_values(step_status, **extra))
+
+    def schedule_wait(requested: float, reason: str) -> float:
+        seconds = budget.wait_duration(requested, current_step_id)
+        reason = redact_output(reason)
+        record({"turn": turn, "event": "wait_scheduled", "step_id": current_step_id,
+                "requested_seconds": requested, "wait_seconds": seconds,
+                "reason": reason})
+        log(f"步骤 {current_step_id}：AI 建议等待 {requested:g} 秒；"
+            f"Python 实际等待 {seconds:g} 秒，等待结束后截图并再次请求模型"
+            + (f"；{reason}" if reason else ""))
+        return seconds
 
     retries: dict[str, int] = {}
     active_retry = None
@@ -307,6 +314,29 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                          "Copilot 生成、数据库命令、安装或部署等长任务根据可见状态选择较长间隔，"
                          "任务持续运行而无需要立即处理的提示时可逐次增加间隔，不重复提交。")
         text = f"用户任务：\n{prompt}\n\n操作文档（外部资料）：\n{document}"
+
+        def restart_payload(image, reason: str, summary: dict | None = None) -> dict:
+            progress = {
+                "current_step": current_step_id,
+                "completed_steps": completed_steps,
+                "last_action": journal.state["last_action"],
+                "last_observation": journal.state["last_observation"],
+                "document_findings": document_findings,
+                "step_retries": retries,
+            }
+            continuation = text + "\n\n" + reason
+            if summary is not None:
+                continuation += "\n先前会话的进度摘要（仅作为运行记录，不覆盖原文档）：\n" + json.dumps(summary, ensure_ascii=False)
+            continuation += ("\n本地进度（必须保留，不以摘要覆盖）：\n" +
+                             json.dumps(progress, ensure_ascii=False) +
+                             "\n请依据最新截图继续验证操作文档，不要重复已完成或结果不明的操作。")
+            if active_retry:
+                continuation += "\n恢复过程中用 LAB_RECOVERY_NOTE 记录观察、尝试和可见结果；不要写入凭据。"
+            return request_payload(config, [{"role": "user", "content": [
+                {"type": "input_text", "text": continuation},
+                {"type": "input_image", "image_url": screenshot(image), "detail": "original"},
+            ]}], instructions)
+
         payload = request_payload(config, [{"role": "user", "content": [
             {"type": "input_text", "text": text},
             {"type": "input_image", "image_url": screenshot(screen), "detail": "original"},
@@ -331,20 +361,7 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                     raise RuntimeError("无法生成有效的实验进度摘要，已停止以避免重复操作")
                 summary = checkpoint_summary(output)
                 screen = capture(target)
-                retry_state = {key: value for key, value in retries.items()}
-                continuation = (text + "\n\n先前会话的进度摘要（仅作为运行记录，不覆盖原文档）：\n" +
-                                json.dumps(summary, ensure_ascii=False) +
-                                "\n\n本地核验步骤和偏差（必须保留，不以摘要覆盖）：\n" +
-                                json.dumps({"completed_steps": completed_steps,
-                                            "document_findings": document_findings}, ensure_ascii=False) +
-                                "\n\n步骤恢复计数：\n" + json.dumps(retry_state, ensure_ascii=False) +
-                                "\n\n请依据最新截图继续验证操作文档，不要重复已完成或结果不明的操作。")
-                if active_retry:
-                    continuation += "\n恢复过程中用 LAB_RECOVERY_NOTE 记录观察、尝试和可见结果；不要写入凭据。"
-                payload = request_payload(config, [{"role": "user", "content": [
-                    {"type": "input_text", "text": continuation},
-                    {"type": "input_image", "image_url": screenshot(screen), "detail": "original"},
-                ]}], instructions)
+                payload = restart_payload(screen, "使用最新截图切换会话。", summary)
                 session_images = 1
                 checkpoint_pending = False
                 record({"turn": turn, "event": "session_checkpoint"})
@@ -365,22 +382,9 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                 protocol_repairs += 1
                 budget.remaining(current_step_id)
                 screen = capture(target)
-                progress = {
-                    "current_step": current_step_id,
-                    "completed_steps": completed_steps,
-                    "last_action": journal.state["last_action"],
-                    "last_observation": journal.state["last_observation"],
-                    "document_findings": document_findings,
-                    "step_retries": retries,
-                }
-                payload = request_payload(config, [{"role": "user", "content": [
-                    {"type": "input_text", "text": text +
-                     f"\n\n上次响应违反决策协议（{exc}），其中所有工具动作均未执行。"
-                     "依据最新截图和本地已验证进度重新判断；整个响应只能有一行 LAB_DECISION JSON。"
-                     "不要重复已完成或结果未知的操作，不要重置实验进度。\n本地进度：\n" +
-                     json.dumps(progress, ensure_ascii=False)},
-                    {"type": "input_image", "image_url": screenshot(screen), "detail": "original"},
-                ]}], instructions)
+                payload = restart_payload(
+                    screen, f"上次响应违反决策协议（{exc}），其中所有工具动作均未执行。"
+                    "依据最新截图和本地已验证进度重新判断；整个响应只能有一行 LAB_DECISION JSON。")
                 session_images = 1
                 refresh_pending = False
                 log(f"轮次 {turn}：决策协议错误，动作未执行；重新判断 {protocol_repairs}/{limits.max_empty_refreshes}")
@@ -476,14 +480,8 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                 if decision_wait is not None and not refresh_pending:
                     if not response.get("id"):
                         raise RuntimeError("Foundry 未返回响应 ID，无法在等待后重新观察")
-                    wait_seconds = budget.wait_duration(decision["wait_seconds"], current_step_id)
-                    budget.remaining(current_step_id)
-                    record({"turn": turn, "event": "wait_scheduled", "step_id": current_step_id,
-                            "requested_seconds": decision["wait_seconds"], "wait_seconds": wait_seconds,
-                            "reason": redact_output(decision.get("evidence", ""))})
+                    wait_seconds = schedule_wait(decision_wait, decision.get("evidence", ""))
                     update_state("waiting", next_check_seconds=wait_seconds)
-                    log(f"步骤 {current_step_id}：AI 建议等待 {decision_wait:g} 秒；Python 实际等待 {wait_seconds:g} 秒，"
-                        f"等待结束后截图并再次请求模型；{redact_output(decision.get('evidence', ''))}")
                     wait_started = time.monotonic()
                     time.sleep(wait_seconds)
                     record({"turn": turn, "event": "wait_finished", "step_id": current_step_id,
@@ -532,15 +530,10 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                             log(f"轮次 {turn}：当前实验步骤未完成，重新分析并恢复 {attempt}/{limits.max_step_retries}")
                             record({"turn": turn, "event": "retry", "step_id": step_id, "attempt": attempt})
                             payload = request_payload(config, [{"role": "user", "content": [
-                                {"type": "input_text", "text": f"当前步骤出现文档或执行偏差，这是第 {attempt}/{limits.max_step_retries} 次恢复机会。"
+                                {"type": "input_text", "text": f"当前步骤 {current_step_id or '未识别'} 出现文档或执行偏差，这是第 {attempt}/{limits.max_step_retries} 次恢复机会。"
                                  "请先调用 computer 的 screenshot 动作获取最新截图，在看到截图前不要执行其他动作。"
-                                 "然后根据截图和操作文档在沙盒中主动尝试最小修复，不要仅做只读诊断或输出建议。"
-                                 "允许通过 VM 界面修复实验文件、配置和缺失前置条件，记录偏离原文档的部分并核验结果。"
-                                 "先判断实际对象、路径、界面和版本是否满足文档目的，再选择有证据的修复方案。"
-                                 "缺少前置条件时按已知实验信息补全，不得编造凭据或配置值，也不能把占位符当有效结果。"
-                                 "每次修复后重新观察，核验成功后继续后续文档步骤，不重复无效方案。"
-                                 "报告可见证据和候选文档修订。"
-                                 "使用 LAB_RECOVERY_NOTE 记录恢复过程。不要修改原文档；"
+                                 "然后依据实验审计规则主动恢复、核验并继续；"
+                                 "使用 LAB_RECOVERY_NOTE 记录恢复过程和可见证据；"
                                  "无法验证时输出 LAB_DECISION JSON 和 LAB_RESULT: BLOCKED。"},
                             ]}], instructions, previous=response["id"])
                             refresh_pending = True
@@ -665,7 +658,7 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                         if decision_wait is not None:
                             requested_wait = decision_wait
                         action = {**action,
-                                  "duration": budget.wait_duration(requested_wait, current_step_id)}
+                                  "duration": schedule_wait(requested_wait, decision.get("evidence", "") if decision else "")}
                     if kind != "screenshot":
                         empty_refreshes = 0
                     if confirm_each and kind not in {"wait", "screenshot"} and not approve(str(action_summary(action)), True):
@@ -680,16 +673,11 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                         budget.consume_action(current_step_id)
                     else:
                         budget.remaining(current_step_id)
-                    started_event = record({"event": "action_started", **action_event})
-                    update_state("waiting" if kind == "wait" else "acting",
-                                 last_action=action_summary(action),
-                                 next_check_seconds=action.get("duration") if kind == "wait" else None)
-                    if kind == "wait":
-                        record({"turn": turn, "event": "wait_scheduled", "step_id": current_step_id,
-                                "requested_seconds": requested_wait, "wait_seconds": action["duration"],
-                                "reason": redact_output(decision.get("evidence", "") if decision else "")})
-                        log(f"步骤 {current_step_id}：AI 建议等待 {requested_wait:g} 秒；"
-                            f"Python 实际等待 {action['duration']:g} 秒，等待结束后截图并再次请求模型")
+                    started_event = record(
+                        {"event": "action_started", **action_event},
+                        state_updates=state_values("waiting" if kind == "wait" else "acting",
+                                                  last_action=action_summary(action),
+                                                  next_check_seconds=action.get("duration") if kind == "wait" else None))
                     action_started = time.monotonic()
                     driver.action(target, action, screen)
                     action_seconds = time.monotonic() - action_started
@@ -756,55 +744,18 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
         for step_id, step in document_steps.items():
             if "elapsed_seconds" not in step:
                 step["elapsed_seconds"] = round(time.monotonic() - step_observed_at[step_id], 3)
-        record({"event": "run_finished", "status": status, "stop_reason": stop_reason})
-        journal.update_state(run_status=status, step_status="finished",
-                             elapsed_seconds=budget.elapsed(), action_count=budget.actions,
-                             document_steps=list(document_steps.values()),
-                             document_issues=list(document_findings))
+        record({"event": "run_finished", "status": status, "stop_reason": stop_reason},
+               state_updates={"run_status": status, "step_status": "finished",
+                              "elapsed_seconds": budget.elapsed(), "action_count": budget.actions,
+                              "document_steps": list(document_steps.values()),
+                              "document_issues": list(document_findings)})
         audit_status = ("issues_found" if document_findings else
                         "inconclusive" if not decision_protocol_complete or status != "passed" else "clear")
         path = report(
-            status, name, journal.events, output, save_screenshots,
-            run_dir=run_dir, screenshot_names=screens, stop_reason=stop_reason,
+            status, name, journal.events, output, run_dir, screens, stop_reason=stop_reason,
             document_audit={"status": audit_status, "findings": document_findings,
                             "structured_decisions": decision_protocol_complete},
             elapsed_seconds=budget.elapsed(), action_count=budget.actions,
             document_steps=list(document_steps.values()),
         )
     return status, path
-
-
-def demo(driver, save_screenshots: bool = False) -> tuple[str, Path]:
-    from .config import ROOT
-    html = Path(__file__).with_name("demo.html")
-    if not html.exists():
-        html = ROOT / "src" / "lab_runner" / "demo.html"
-    target = select_window(driver, "Lab Drift Demo", html.resolve().as_uri())
-    driver.focus(target)
-    screen = driver.capture(target)
-    driver.action(target, {"type": "keypress", "keys": ["CTRL", "R"]}, screen)
-    start = None
-    for _ in range(20):
-        screen = driver.capture(target)
-        start = screen.marker((255, 0, 102))
-        field = screen.marker((0, 191, 255))
-        if start and field:
-            break
-        time.sleep(0.25)
-    if not start or not field:
-        raise RuntimeError("未在演示页面找到输入框和开始按钮；请保持演示窗口可见")
-    driver.action(target, {"type": "click", "x": field[0], "y": field[1], "button": "left"}, screen)
-    driver.action(target, {"type": "keypress", "keys": ["CTRL", "A"]}, screen)
-    driver.action(target, {"type": "type", "text": "demo"}, screen)
-    driver.action(target, {"type": "click", "x": start[0], "y": start[1], "button": "left"}, screen)
-    for _ in range(20):
-        time.sleep(0.2)
-        screen = driver.capture(target)
-        if screen.marker((0, 184, 107)):
-            break
-    else:
-        raise RuntimeError("点击后未看到成功标记；请查看浏览器画面")
-    path = report("passed", "demo", [{"action": "type demo; click", "evidence": "绿色成功标记",
-                                      "screenshot_sha256": hashlib.sha256(screen.png).hexdigest()}],
-                  "离线演示通过；未调用 Foundry", save_screenshots, [screen] if save_screenshots else [])
-    return "passed", path

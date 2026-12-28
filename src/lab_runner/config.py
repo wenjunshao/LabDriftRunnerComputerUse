@@ -21,8 +21,6 @@ class Config:
     model: str = DEFAULT_MODEL
     agent: str | None = None
     client_id: str | None = None
-    gateway: str | None = None
-    gateway_token: str | None = None
     auth: str = "auto"
 
     @classmethod
@@ -32,15 +30,13 @@ class Config:
             model=os.environ.get("FOUNDRY_DEPLOYMENT") or os.environ.get("FOUNDRY_MODEL") or DEFAULT_MODEL,
             agent=os.environ.get("FOUNDRY_AGENT") or None,
             client_id=os.environ.get("AZURE_CLIENT_ID") or None,
-            gateway=os.environ.get("LAB_GATEWAY_URL") or None,
-            gateway_token=os.environ.get("LAB_GATEWAY_TOKEN") or None,
             auth=os.environ.get("FOUNDRY_AUTH") or "auto",
         )
 
 
 def experiments(path: Path | None = None) -> dict[str, dict]:
     path = path or ROOT / "labs.json"
-    data = {"demo": {"title": "Lab Drift Demo", "prompt": "点击开始实验并确认成功标记。"}}
+    data: dict[str, dict] = {}
     candidates = (path,) if path.name == "labs.local.json" else (path, path.with_name("labs.local.json"))
     for candidate in candidates:
         if candidate.exists():
@@ -49,8 +45,6 @@ def experiments(path: Path | None = None) -> dict[str, dict]:
             if not isinstance(values, dict):
                 raise ValueError("实验注册表必须是 JSON 对象")
             data.update(values)
-    if not isinstance(data, dict):
-        raise ValueError("实验注册表必须是 JSON 对象")
     for name, item in data.items():
         if not isinstance(name, str) or not isinstance(item, dict):
             raise ValueError("实验配置必须是名称到对象的映射")
@@ -65,8 +59,6 @@ def add_experiment(name: str, item: dict, path: Path | None = None) -> Path:
             raise ValueError("本地实验注册表必须是 JSON 对象")
     else:
         data = {}
-    if name == "demo":
-        raise ValueError("demo 是内置离线实验，请使用其他名称")
     if name in data:
         raise ValueError(f"实验已存在：{name}；请直接编辑本地配置")
     data[name] = item

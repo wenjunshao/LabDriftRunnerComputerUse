@@ -142,7 +142,7 @@ class RunJournal:
         }
         self._write_state()
 
-    def record(self, event: dict) -> dict:
+    def record(self, event: dict, *, state_updates: dict | None = None) -> dict:
         entry = {
             "sequence": len(self.events) + 1,
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -151,6 +151,8 @@ class RunJournal:
         with self.path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
         self.events.append(entry)
+        if state_updates:
+            self.state.update(state_updates)
         self.state["last_event_sequence"] = entry["sequence"]
         self.state["updated_at"] = entry["timestamp"]
         self._write_state()
