@@ -148,6 +148,27 @@ def request_payload(config: Config, input_value: list, instructions: str | None 
     return payload
 
 
+def response_token_usage(response: dict) -> dict[str, int] | None:
+    usage = response.get("usage")
+    if not isinstance(usage, dict):
+        return None
+
+    def count(value):
+        return type(value) is int and value >= 0
+
+    input_tokens, output_tokens = usage.get("input_tokens"), usage.get("output_tokens")
+    if not count(input_tokens) or not count(output_tokens):
+        return None
+    result = {"input_tokens": input_tokens, "output_tokens": output_tokens,
+              "total_tokens": input_tokens + output_tokens}
+    for details, key in (("input_tokens_details", "cached_tokens"), ("output_tokens_details", "reasoning_tokens")):
+        values = usage.get(details)
+        value = values.get(key) if isinstance(values, dict) else None
+        if count(value):
+            result[key] = value
+    return result
+
+
 def response_parts(response: dict) -> tuple[list[dict], str]:
     calls = []
     texts = []

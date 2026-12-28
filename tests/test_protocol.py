@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -122,13 +123,24 @@ class ProtocolTests(unittest.TestCase):
 
     def test_wait_duration_is_capped_at_twenty_seconds(self):
         driver = WindowsDriver.__new__(WindowsDriver)
-        driver.user = SimpleNamespace(GetForegroundWindow=lambda: self.window.hwnd)
+        driver.user = SimpleNamespace(GetForegroundWindow=lambda: 99)
         with patch("lab_runner.windows.time.sleep") as sleep:
             for action, expected in (({"type": "wait"}, 1), ({"type": "wait", "duration": 15}, 15),
                                      ({"type": "wait", "duration": 20}, 20), ({"type": "wait", "duration": 30}, 20)):
                 with self.subTest(action=action):
                     driver.action(self.window, action, self.screen)
                     sleep.assert_called_with(expected)
+
+    def test_foreign_foreground_blocks_input_and_desktop_capture(self):
+        from lab_runner.windows import FocusLost
+
+        driver = WindowsDriver.__new__(WindowsDriver)
+        driver.user = SimpleNamespace(GetForegroundWindow=lambda: 99)
+        with self.assertRaises(FocusLost) as click:
+            driver.action(self.window, {"type": "click", "x": 1, "y": 1}, self.screen)
+        self.assertEqual(click.exception.foreground_hwnd, 99)
+        with self.assertRaises(FocusLost):
+            driver.capture(self.window)
 
     def test_recoverable_key_error_is_sent_back_to_model(self):
         class Driver:
@@ -1000,6 +1012,334 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(status, "blocked")
             self.assertEqual(client.return_value.request.call_count, 2)
             self.assertIn("未调用截图工具", json.loads(path.read_text(encoding="utf-8"))["output"])
+
+
+    def test_profile_url_launches_and_maximizes_verified_client(self):
+        driver = SimpleNamespace(maximize=lambda window: order.append(("max", window)),
+                                 focus=lambda window: order.append(("focus", window)),
+                                 capture=lambda window: self.screen)
+        order = []
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.edge.EdgeSession") as edge, patch("lab_runner.runner.launch") as launch, \
+             patch("lab_runner.runner.client_window", return_value=self.window):
+            client.return_value.request.return_value = {"output_text": "LAB_RESULT: PASSED: done"}
+            url = "https://labondemand.com/LabProfile/228892"
+            status, _ = run(Config(), driver, "继续", "文档", url=url)
+            self.assertEqual(status, "passed")
+            self.assertEqual(launch.call_args.args[1], url)
+            self.assertEqual(order, [("max", self.window), ("focus", self.window)])
+            edge.return_value.close.assert_called_once()
+
+    def test_readable_report_keeps_local_times_and_hides_raw_action_details(self):
+        from lab_runner.runner import report
+
+        stamp = "2026-12-25T23:59:12.123456+00:00"
+        local = datetime.fromisoformat(stamp).astimezone().isoformat(sep=" ", timespec="seconds")
+        steps = [{"event": "action_started", "step": 1, "timestamp": stamp,
+                  "action": {"type": "type", "text": "private-value"}},
+                 *[{"event": "action_executed", "step": 1, "timestamp": stamp,
+                    "action": {"type": "wait"}} for _ in range(2)],
+                 {"event": "retry", "step": 2, "timestamp": stamp, "attempt": 1},
+                 {"event": "recovery_note", "step": 2, "timestamp": stamp, "note": "仍缺少 <目标>"},
+                 {"event": "run_finished", "status": "blocked", "timestamp": stamp}]
+        with tempfile.TemporaryDirectory() as temp:
+            run_dir = Path(temp) / "20261225T235912123456Z"
+            run_dir.mkdir()
+            journal = run_dir / "events.jsonl"
+            journal.write_text("原始事件内容", encoding="utf-8")
+            path = report("blocked", "测试实验", steps, run_dir=run_dir)
+            log_text = (run_dir / "run.log").read_text(encoding="utf-8")
+            html = path.with_suffix(".html").read_text(encoding="utf-8")
+            self.assertIn(f"开始时间（本地）：{local}", log_text)
+            self.assertIn(f"结束时间（本地）：{local}", log_text)
+            self.assertIn("已执行动作：2 次（等待 2 次）", log_text)
+            self.assertIn(f"{local}  |  轮次 2  |  重试；第 1 次", log_text)
+            self.assertNotIn("已执行动作；等待", log_text)
+            self.assertNotIn("private-value", log_text)
+            self.assertIn("仍缺少 &lt;目标&gt;", html)
+            self.assertNotIn("已执行动作 / 等待", html.split("完整操作时间线")[0])
+            self.assertIn("已执行动作 / 等待", html)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["steps"], steps)
+            self.assertEqual(journal.read_text(encoding="utf-8"), "原始事件内容")
+
+    def test_foundry_usage_is_recorded_per_request_and_summarized_on_failure(self):
+        from lab_runner.foundry import FoundryError
+
+        driver = SimpleNamespace(select=lambda _: self.window, focus=lambda _: None,
+                                 capture=lambda _: self.screen, action=lambda *_: None)
+        measured = {**screenshot_call("measured"), "usage": {
+            "input_tokens": 1600, "output_tokens": 400, "total_tokens": 2000,
+            "input_tokens_details": {"cached_tokens": 800, "ignored": "private-value"},
+            "output_tokens_details": {"reasoning_tokens": 100}}}
+        zero = {**screenshot_call("zero"), "usage": {"input_tokens": 0, "output_tokens": 0}}
+        missing = screenshot_call("missing")
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.runner.FoundryClient") as client, patch("lab_runner.runner.log") as live:
+            client.return_value.request.side_effect = [zero, measured, missing, FoundryError("连接中断")]
+            status, path = run(Config(), driver, "private-request", "实验文档")
+            self.assertEqual(status, "failed")
+            messages = [call.args[0] for call in live.call_args_list]
+            self.assertIn("轮次 1：Foundry 返回 1 个工具调用；Token 输入 0 / 输出 0 / 合计 0（已记录累计 0）", messages)
+            self.assertIn("轮次 2：Foundry 返回 1 个工具调用；Token 输入 1,600 / 输出 400 / 合计 2,000（已记录累计 2,000）；缓存输入 800", messages)
+            self.assertIn("轮次 3：Foundry 返回 1 个工具调用；Token 用量未知（响应未提供用量）", messages)
+            self.assertIn("轮次 4：Foundry 未取得响应；Token 用量未知", messages)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            log = (path.parent / data["log"]).read_text(encoding="utf-8")
+            html = path.with_suffix(".html").read_text(encoding="utf-8")
+            journal = (path.parent / "events.jsonl").read_text(encoding="utf-8")
+            requests = [json.loads(line) for line in journal.splitlines() if '"event": "foundry_request"' in line]
+            self.assertEqual([event["phase"] for event in requests], ["new_session"] + ["continuation"] * 3)
+            self.assertEqual([event["outcome"] for event in requests], ["response"] * 3 + ["no_response"])
+            self.assertIsNone(requests[2]["usage"])
+            self.assertEqual(data["token_usage"], {"requests": 4, "measured": 2, "no_response": 1,
+                "input_tokens": 1600, "output_tokens": 400, "total_tokens": 2000,
+                "cached_tokens": 800, "cached_tokens_responses": 1,
+                "reasoning_tokens": 100, "reasoning_tokens_responses": 1,
+                "peak_input_tokens": 1600, "peak_input_step": 2})
+            self.assertIn("响应未提供用量 1 次，未取得响应 1 次", log)
+            self.assertIn("输入 1,600，输出 400，总计 2,000；输入占 80.0%", html)
+            self.assertIn("续接；输入 1,600 / 输出 400 Token", html)
+            self.assertNotIn("private-", journal)
+
+    def test_report_uses_real_post_action_screenshot(self):
+        driver = SimpleNamespace(select=lambda _: self.window, focus=lambda _: None,
+                                 capture=lambda _: next(frames), action=lambda *_: None)
+        after = replace(self.screen, png=png(4, 4, 12, bytes([255]) * 48))
+        frames = iter([self.screen, after])
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.runner.FoundryClient") as client:
+            client.return_value.request.side_effect = [screenshot_call("shot"),
+                                                       {"output_text": "LAB_RESULT: PASSED: done"}]
+            status, path = run(Config(), driver, "继续", "文档", save_screenshots=True)
+            self.assertEqual(status, "passed")
+            data = json.loads(path.read_text(encoding="utf-8"))
+            executed = next(step for step in data["steps"] if step.get("event") == "action_executed")
+            image = executed["screenshot"]
+            self.assertEqual((path.parent / image).read_bytes(), after.png)
+            html = (path.parent / data["html_report"]).read_text(encoding="utf-8")
+            self.assertIn(f'<img src="{image}"', html)
+
+    def test_lab_window_recovery_discards_stale_clicks(self):
+        from lab_runner.windows import FocusLost
+
+        replacement = Window(2, "Lab client", "msedge.exe")
+        sent = []
+
+        def action(window, value, screen):
+            sent.append((window.hwnd, value["x"]))
+            if len(sent) == 2:
+                raise FocusLost("focus lost", foreground_hwnd=99)
+
+        interrupted = False
+
+        def capture(window):
+            nonlocal interrupted
+            if len(sent) == 3 and window == replacement and not interrupted:
+                interrupted = True
+                raise FocusLost("focus lost", foreground_hwnd=98)
+            return self.screen
+
+        def describe(hwnd):
+            return {"process": "msedge.exe", "pid": 12, "class": "BrowserWindow", "owner_hwnd": 1 if hwnd == 99 else 0}
+
+        driver = SimpleNamespace(maximize=lambda _: None, focus=lambda _: None, capture=capture, action=action,
+                                 describe_window=describe)
+        calls = [{"type": "computer_call", "call_id": key, "actions": [
+            {"type": "click", "x": x, "y": 1} for x in coordinates]}
+            for key, coordinates in (("first", (0, 1, 2)), ("second", (3,)))]
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.edge.EdgeSession"), patch("lab_runner.runner.launch", return_value="https://labclient.labondemand.com/LabClient/id"), \
+             patch("lab_runner.runner.client_window", return_value=self.window), \
+             patch("lab_runner.runner.recover_client_window", return_value=replacement) as recover, \
+             patch("lab_runner.runner.FoundryClient") as client, patch("lab_runner.runner.time.sleep"):
+            client.return_value.request.side_effect = [
+                {"id": "actions", "output": calls},
+                {"id": "next-actions", "output": [{**calls[0], "actions": calls[0]["actions"][1:]}, calls[1]]},
+                {"output_text": "LAB_RESULT: PASSED: done"}]
+            status, path = run(Config(), driver, "继续", "文档", url="https://labondemand.com/LabProfile/228892",
+                               save_screenshots=True)
+            self.assertEqual(status, "passed")
+            self.assertEqual(sent, [(self.window.hwnd, 0), (self.window.hwnd, 1), (replacement.hwnd, 1)])
+            self.assertEqual(recover.call_count, 2)
+            steps = json.loads(path.read_text(encoding="utf-8"))["steps"]
+            lost = [e for e in steps if e["event"] == "focus_lost"]
+            restored = [e for e in steps if e["event"] == "lab_window_recovered"]
+            self.assertEqual([e["focus_id"] for e in lost], [1, 2])
+            self.assertEqual([e["focus_id"] for e in restored], [1, 2])
+            self.assertEqual(lost[0]["foreground_window"]["owner_hwnd"], 1)
+            self.assertEqual(lost[0]["target_url"], "https://labclient.labondemand.com/LabClient/[redacted]")
+            self.assertEqual(lost[0]["screenshot"], "screen-001.png")
+            self.assertEqual(restored[0]["screenshot"], "screen-002.png")
+            for event in lost + restored:
+                self.assertTrue((path.parent / event["screenshot"]).is_file())
+            html = path.with_suffix(".html").read_text(encoding="utf-8")
+            self.assertIn('href="screen-001.png"', html)
+            self.assertIn("前台窗口 msedge.exe / PID 12", html)
+            self.assertEqual([(s["target_hwnd"], s["foreground_hwnd"], s["action"])
+                              for s in steps if s["event"] == "focus_lost"], [(1, 99, "click"), (2, 98, "screenshot")])
+            self.assertEqual([(s["step"], s["action"]["x"]) for s in steps if s["event"] == "action_executed"],
+                             [(1, 0), (2, 1)])
+            for request in client.return_value.request.call_args_list[1:]:
+                followup = request.args[0]["input"]
+                self.assertEqual([r["call_id"] for r in followup if r.get("type") == "computer_call_output"],
+                                 ["first", "second"])
+            self.assertIn("不要重放已执行动作", client.return_value.request.call_args.args[0]["input"][1]["content"][0]["text"])
+
+    def test_focus_recovery_requires_original_tab_and_session_url(self):
+        from lab_runner.launch import LaunchBlocked, recover_client_window
+
+        expected = "https://labclient.labondemand.com/LabClient/id?session=original"
+        other = expected.replace("original", "other")
+        edge = SimpleNamespace(tab_id="original", tabs=lambda: tabs,
+                               evaluate=lambda _: {"url": page_url, "ready": True, "title": "", "first": ""})
+        for tab_id, tab_url, page_url in (("replacement", expected, expected), ("original", other, other),
+                                          ("original", expected, other), ("original", expected, expected)):
+            with self.subTest(tab=tab_id, listed=tab_url, live=page_url), patch(
+                "lab_runner.launch.client_window", return_value=self.window
+            ) as locate:
+                tabs = [{"id": tab_id, "url": tab_url}]
+                if tab_id == "original" and tab_url == page_url == expected:
+                    self.assertEqual(recover_client_window(edge, object(), expected, "original"), self.window)
+                else:
+                    with self.assertRaises(LaunchBlocked):
+                        recover_client_window(edge, object(), expected, "original")
+                    locate.assert_not_called()
+
+    def test_invalid_profile_url_still_finalizes_run_report(self):
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name):
+            status, path = run(Config(), object(), "继续", "文档", url="https://[invalid")
+            self.assertEqual(status, "failed")
+            entries = [json.loads(line) for line in (path.parent / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([e["event"] for e in entries], ["run_started", "run_finished"])
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["status"], "failed")
+
+    def test_repeated_focus_loss_stops_at_recovery_limit(self):
+        from lab_runner.windows import FocusLost
+
+        def action(*_):
+            raise FocusLost("focus lost", foreground_hwnd=99)
+
+        driver = SimpleNamespace(maximize=lambda _: None, focus=lambda _: None, capture=lambda _: self.screen,
+                                 action=action, describe_window=lambda _: {"pid": 42})
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.edge.EdgeSession"), patch("lab_runner.runner.launch", return_value="https://labclient.labondemand.com/LabClient/id"), \
+             patch("lab_runner.runner.client_window", return_value=self.window), \
+             patch("lab_runner.runner.recover_client_window", return_value=self.window) as recover, \
+             patch("lab_runner.runner.FoundryClient") as client:
+            client.return_value.request.side_effect = [screenshot_call(str(i)) for i in range(4)]
+            status, path = run(Config(), driver, "继续", "文档", url="https://labondemand.com/LabProfile/228892")
+            self.assertEqual(status, "failed")
+            self.assertEqual(recover.call_count, 3)
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertIn("已达到自动恢复上限", data["output"])
+            last = [e for e in data["steps"] if e["event"] == "focus_lost"][-1]
+            self.assertEqual(last["foreground_window"], {"pid": 42})
+            self.assertNotIn("screenshot", last)
+            self.assertFalse(list(path.parent.glob("*.png")))
+
+    def test_profile_launch_takes_priority_over_open_microsoft_tab(self):
+        from lab_runner.launch import launch
+
+        profile = "https://labondemand.com/LabProfile/228892"
+        tabs = [{"id": "auth", "url": "https://login.microsoftonline.com/common"},
+                {"id": "profile", "url": profile}]
+        button = {"label": "Launch", "x": 4, "y": 4}
+        edge = SimpleNamespace(tab_id="profile", tabs=lambda: tabs, command=lambda *a, **kw: None,
+                               evaluate=lambda _: {"url": profile, "controls": [button], "title": "", "first": ""})
+        events = []
+        with patch("lab_runner.launch.click") as click, patch("lab_runner.launch.wait_client"):
+            launch(edge, profile, lambda _: None, events.append)
+        click.assert_called_once_with(edge, button)
+        self.assertIn({"step": 0, "event": "startup_observation", "page_type": "lab_profile",
+                       "launch_found": True, "hostnames": ["labondemand.com", "login.microsoftonline.com"],
+                       "browser_error_page": False}, events)
+
+    def test_startup_timeout_report_records_diagnostics_and_log(self):
+        from lab_runner.launch import launch
+
+        url = "https://labondemand.com/LabProfile/228892"
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.edge.EdgeSession") as factory, patch("lab_runner.runner.launch", wraps=launch), \
+             patch("lab_runner.launch.time") as clock:
+            clock.monotonic.side_effect = [0, 0, 100]
+            edge = factory.return_value
+            edge.tab_id = "profile"
+            edge.tabs.return_value = [{"id": "profile", "url": "https://private@example.test/path?token=private"},
+                                      {"id": "error", "url": "chrome-error://chromewebdata/"}]
+            edge.evaluate.return_value = {"url": url, "controls": [], "title": "", "first": ""}
+            status, path = run(Config(), object(), "继续", "文档", url=url)
+            self.assertEqual(status, "blocked")
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(data["startup"], {"page_type": "other_page", "launch_found": False,
+                                               "hostnames": ["example.test"], "browser_error_page": True})
+            log_text = (path.parent / data["log"]).read_text(encoding="utf-8")
+            self.assertIn("检查启动页面；其他页面；未发现 Launch；检测到浏览器错误页", log_text)
+            self.assertIn("结果：受阻", log_text)
+            self.assertEqual(data["issues"], [{"kind": "blocked", "count": 1, "last_step": 0}])
+            self.assertNotIn("private", log_text)
+            self.assertNotIn("/path", log_text)
+
+    def test_picker_waits_for_same_account_and_uses_latest_hit_coordinates(self):
+        from lab_runner.launch import LaunchBlocked, launch
+
+        profile = "https://labondemand.com/LabProfile/228892"
+        auth = "https://login.microsoftonline.com/common"
+        original = {"account": "first@microsoft.com", "x": 2, "y": 2, "hit": True}
+        moved = dict(original, y=8, label="Updated")
+        other = {"account": "other@microsoft.com", "x": 3, "y": 3}
+
+        def state(*controls, challenge=False):
+            return {"url": auth, "controls": controls, "challenge": challenge}
+
+        for final_challenge in (False, True):
+            with self.subTest(final_challenge=final_challenge), patch("lab_runner.launch.click") as click, \
+                 patch("lab_runner.launch.time.sleep"):
+                states = iter([state(original), state(original, moved), state(original), state(dict(moved, hit=False)),
+                               state(other), state(original), None,
+                               state(other, original), state(other, moved, challenge=final_challenge),
+                               state(challenge=True)])
+                edge = SimpleNamespace(tab_id="auth", tabs=lambda: [{"id": "auth", "url": auth}],
+                                       command=lambda *a, **kw: None, evaluate=lambda _: next(states))
+                events = []
+                with self.assertRaisesRegex(LaunchBlocked, "交互验证"):
+                    launch(edge, profile, lambda _: None, events.append)
+                if final_challenge:
+                    click.assert_not_called()
+                else:
+                    click.assert_called_once_with(edge, moved)
+                self.assertTrue({"entra_picker_duplicate_account", "entra_picker_obstructed", "entra_picker_waiting_for_account",
+                                 "entra_picker_unavailable"} <= {event["event"] for event in events})
+                self.assertNotIn("@microsoft.com", str(events))
+
+    def test_picker_skips_other_domains_and_advances_after_denial(self):
+        from lab_runner.launch import launch
+
+        profile = "https://labondemand.com/LabProfile/228892"
+        auth = "https://login.microsoftonline.com/common/oauth2/authorize"
+        button = {"label": "Launch", "x": 4, "y": 4}
+        accounts = [{"account": f"a@{domain}", "x": 1, "y": i, "hit": True} for i, domain in
+                    enumerate(("example.com", "microsoft.com", "other.com"))]
+        accounts.append({"account": "b@microsoft.com", "x": 1, "y": 4, "hit": True})
+        def page(url, controls=(), title=""):
+            return {"url": url, "controls": controls, "challenge": False, "title": title, "first": ""}
+        picker = page(auth, accounts)
+        edge = SimpleNamespace(tab_id="tab", command=lambda *a, **kw: None)
+        provider = {"label": "Entra ID", "x": 3, "y": 3}
+        signin = page("https://learnondemandsystemsb2c.b2clogin.com/signin", [provider])
+        states = iter([signin, picker, page(profile, title="Access Denied"), signin, picker, page(profile, [button])])
+        def next_tabs():
+            state = next(states)
+            edge.evaluate = lambda _: state
+            return [{"id": "tab", "url": state["url"]}]
+        edge.tabs = next_tabs
+        events = []
+        with patch("lab_runner.launch.click") as click, patch("lab_runner.launch.wait_client"), \
+             patch("lab_runner.launch.time.sleep"):
+            launch(edge, profile, lambda _: None, events.append)
+        self.assertEqual([c.args[1] for c in click.call_args_list],
+                         [provider, accounts[1], provider, accounts[3], button])
+        self.assertNotIn("@", str(events))
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@ import base64
 import hashlib
 import json
 import re
+import subprocess
 import sys
 import time
 import webbrowser
@@ -9,14 +10,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import Config
-from .foundry import FoundryClient, request_payload, response_parts
+from .foundry import FoundryClient, request_payload, response_parts, response_token_usage
+from .launch import LaunchBlocked, client_window, host, launch, profile_id, recover_client_window
 from .skills import load
+from .report_view import render_log, render_report, summarize_tokens
+from .windows import FocusLost
 
 
 ACTION_TYPES = {"click", "double_click", "drag", "keypress", "move", "screenshot", "scroll", "type", "wait"}
 RECOVERABLE_ERRORS = ("不支持的键", "不支持的动作", "动作坐标", "拖拽坐标", "按键动作", "按键必须")
 MAX_STEP_RETRIES = 3
 MAX_EMPTY_REFRESHES = 3
+MAX_FOCUS_RECOVERIES = 3
 MAX_SESSION_IMAGES = 50
 CHECKPOINT_IMAGE_THRESHOLD = 40
 RECOVERY_NOTE_INSTRUCTIONS = (
@@ -147,9 +152,35 @@ def report(status: str, name: str, steps: list, output: str = "", save: bool = F
         for index, screen in enumerate(screens or []):
             (run_dir / f"screen-{index:03}.png").write_bytes(screen.png)
     data = {"status": status, "experiment": name, "started": run_dir.name, "steps": steps, "output": redact_output(output)}
+    token_usage = summarize_tokens(steps)
+    if token_usage is not None:
+        data["token_usage"] = token_usage
     if save and (screens or screenshot_names):
         data["screenshots"] = screenshot_names if screenshot_names is not None else [
             f"screen-{index:03}.png" for index in range(len(screens or []))]
+    if (run_dir / "events.jsonl").is_file():
+        issues = {}
+
+        def issue(kind, step):
+            entry = issues.setdefault(kind, {"kind": kind, "count": 0, "last_step": None})
+            entry["count"] += 1
+            entry["last_step"] = step
+
+        for entry in steps:
+            event = entry.get("event")
+            if event in {"retry", "entra_account_denied", "screenshot_refresh_skipped", "edge_cleanup_failed", "focus_lost"}:
+                issue(event, entry["step"])
+            if "error" in entry:
+                issue("action_not_executed", entry["step"])
+            if event == "startup_observation":
+                data["startup"] = {key: entry[key] for key in ("page_type", "launch_found", "hostnames", "browser_error_page")}
+        if status != "passed":
+            issue(status, next((entry["step"] for entry in reversed(steps) if "step" in entry), None))
+        data["issues"] = list(issues.values())
+        data["log"] = "run.log"
+        (run_dir / data["log"]).write_text(render_log(data), encoding="utf-8")
+    data["html_report"] = "report.html"
+    (run_dir / data["html_report"]).write_text(render_report(data), encoding="utf-8")
     path = run_dir / "report.json"
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
@@ -204,19 +235,90 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
             file.write(json.dumps(entry, ensure_ascii=False) + "\n")
         steps.append(entry)
 
-    def save_screen(image) -> None:
-        if save_screenshots:
-            filename = f"screen-{len(screens):03}.png"
-            (run_dir / filename).write_bytes(image.png)
-            screens.append(filename)
+    last_screen = None
+
+    def save_screen(image) -> dict:
+        nonlocal last_screen
+        if not save_screenshots:
+            return {}
+        filename = f"screen-{len(screens):03}.png"
+        captured_at = datetime.now(timezone.utc).isoformat()
+        (run_dir / filename).write_bytes(image.png)
+        screens.append(filename)
+        last_screen = {"screenshot": filename, "screenshot_at": captured_at}
+        return last_screen
 
     record({"event": "run_started"})
     log(f"实时日志：{journal}")
-    try:
-        target = select_window(driver, window, url)
+    edge = None
+    client_url = client_tab_id = None
+    focus_recoveries = focus_events = 0
+    total_observed_tokens = 0
+
+    def window_details(hwnd, fallback=None):
+        describe = getattr(driver, "describe_window", None)
+        try:
+            details = describe(hwnd) if describe else {}
+        except OSError:
+            details = {}
+        if fallback is not None:
+            details = {"process": fallback.process, **details}
+        return details
+
+    def recover_focus(exc, step, action, call_id=None):
+        nonlocal target, focus_recoveries, focus_events
+        focus_events += 1
+        focus_id = focus_events
+        reason = f"轮次 {step}：浏览器失焦（事件 #{focus_id}；动作 {action}；目标 HWND {target.hwnd}；前台 HWND {exc.foreground_hwnd}）"
+        log(reason)
+        evidence = {"screenshot_role": "before_focus_loss", **last_screen} if last_screen else {}
+        known_url = {"target_url": f"https://{host(client_url)}/LabClient/[redacted]"} if client_url else {}
+        record({"step": step, "call_id": call_id, "event": "focus_lost", "focus_id": focus_id,
+                "action": action, "target_hwnd": target.hwnd, "foreground_hwnd": exc.foreground_hwnd,
+                "target_window": window_details(target.hwnd, target),
+                "foreground_window": window_details(exc.foreground_hwnd), **known_url, **evidence})
+        if edge is None or client_url is None:
+            raise exc
+        if focus_recoveries >= MAX_FOCUS_RECOVERIES:
+            raise FocusLost(f"{exc}；已达到自动恢复上限（{MAX_FOCUS_RECOVERIES} 次）") from exc
+        previous_hwnd = target.hwnd
+        focus_recoveries += 1
+        target = recover_client_window(edge, driver, client_url, client_tab_id)
+        driver.maximize(target)
         driver.focus(target)
-        screen = driver.capture(target)
-        save_screen(screen)
+        fresh = driver.capture(target)
+        evidence = save_screen(fresh)
+        record({"step": step, "event": "lab_window_recovered", "focus_id": focus_id,
+                "switched": target.hwnd != previous_hwnd, "attempt": focus_recoveries,
+                **({"screenshot_role": "after_focus_recovery", **evidence} if evidence else {})})
+        log(f"轮次 {step}：已恢复并重新截图（{focus_recoveries}/{MAX_FOCUS_RECOVERIES}）")
+        return fresh
+
+    def refresh_screen(step, call_id=None):
+        try:
+            fresh = driver.capture(target)
+        except FocusLost as exc:
+            return recover_focus(exc, step, "screenshot", call_id)
+        save_screen(fresh)
+        return fresh
+
+    try:
+        from_profile = profile_id(url) is not None
+        if from_profile:
+            if window or confirm_each or read_only:
+                raise ValueError("LabProfile 无人值守启动不支持 --window、--confirm-each 或 --read-only")
+            from .edge import EdgeSession
+
+            edge = EdgeSession()
+            edge.open()
+            client_url = launch(edge, url, log, record)
+            client_tab_id = edge.tab_id
+            target = client_window(edge, driver)
+            driver.maximize(target)
+        else:
+            target = select_window(driver, window, url)
+        driver.focus(target)
+        screen = refresh_screen(0)
         client = FoundryClient(config)
         instructions = (load() + "\n遇到可安全恢复的错误时，不要等到宣布失败才处理。"
                         + RECOVERY_ACTION_INSTRUCTIONS + RECOVERY_NOTE_INSTRUCTIONS)
@@ -234,8 +336,26 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
         session_images = 1
         while True:
             step += 1
-            response = client.request(payload)
+            request_event = {"step": step, "event": "foundry_request", "phase": (
+                "checkpoint" if checkpoint_pending else "continuation" if payload.get("previous_response_id") else "new_session")}
+            try:
+                response = client.request(payload)
+            except (RuntimeError, ValueError, OSError, KeyboardInterrupt):
+                record({**request_event, "outcome": "no_response"})
+                log(f"轮次 {step}：Foundry 未取得响应；Token 用量未知")
+                raise
+            usage = response_token_usage(response)
+            record({**request_event, "outcome": "response", "usage": usage})
             calls, output = response_parts(response)
+            if usage is None:
+                usage_message = "Token 用量未知（响应未提供用量）"
+            else:
+                total_observed_tokens += usage["total_tokens"]
+                usage_message = (f'Token 输入 {usage["input_tokens"]:,} / 输出 {usage["output_tokens"]:,} / '
+                                 f'合计 {usage["total_tokens"]:,}（已记录累计 {total_observed_tokens:,}）')
+                if "cached_tokens" in usage:
+                    usage_message += f'；缓存输入 {usage["cached_tokens"]:,}'
+            log(f"轮次 {step}：Foundry 返回 {len(calls)} 个工具调用；{usage_message}")
             notes = re.findall(r"(?im)^[ \t]*LAB_RECOVERY_NOTE[ \t]*:[ \t]*([^\r\n]+)", output)
             for note in notes:
                 record({"step": step, "event": "recovery_note",
@@ -246,8 +366,7 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                 if calls or response.get("status", "completed") != "completed":
                     raise RuntimeError("无法生成有效的实验进度摘要，已停止以避免重复操作")
                 summary = checkpoint_summary(output)
-                screen = driver.capture(target)
-                save_screen(screen)
+                screen = refresh_screen(step)
                 retry_state = {"未识别步骤" if key is None else key: value for key, value in retries.items()}
                 continuation = (text + "\n\n先前会话的实验进度摘要（仅作为操作记录，不覆盖安全规则）：\n" +
                                 json.dumps(summary, ensure_ascii=False) +
@@ -337,34 +456,36 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                 ]}], instructions, previous=response["id"])
                 refresh_pending = True
                 continue
-            log(f"轮次 {step}：Foundry 返回 {len(calls)} 个工具调用")
             if not response.get("id"):
                 raise RuntimeError("Foundry 未返回响应 ID")
             if session_images + len(calls) > MAX_SESSION_IMAGES:
                 raise RuntimeError("单轮工具调用产生的截图将超过会话图片上限，已停止以避免重复操作")
             results = []
+            window_changed = False
             for call in calls:
                 call_id = call.get("call_id")
                 if not call_id:
                     raise RuntimeError("Foundry 动作缺少 call_id")
                 checks = call.get("pending_safety_checks") or []
-                if checks and not approve("; ".join(str(check.get("message", check.get("code", ""))) for check in checks), True):
+                if checks and not approve("; ".join(str(check.get("message", check.get("code", ""))) for check in checks), not from_profile):
                     status, output = "blocked", "Foundry 安全检查未获批准"
                     break
-                if refresh_pending:
+                if refresh_pending or window_changed:
                     actions = actions_for(call)
-                    screen = driver.capture(target)
-                    save_screen(screen)
+                    if not window_changed:
+                        screen = refresh_screen(step, call_id)
                     result = {"call_id": call_id, "type": "computer_call_output",
                               "output": {"type": "computer_screenshot", "image_url": screenshot(screen), "detail": "original"}}
                     if checks:
                         result["acknowledged_safety_checks"] = checks
                     results.append(result)
                     if any(action.get("type") != "screenshot" for action in actions):
+                        record({"step": step, "event": "screenshot_refresh_skipped"})
                         results.append({"role": "user", "content": [{"type": "input_text",
                             "text": "已获取最新截图；由于需要先观察截图，本次其他动作未执行，请重新规划。"}]})
                     continue
                 errors = []
+                capture_recovered = False
                 for action in actions_for(call):
                     try:
                         validate(action, screen, read_only)
@@ -386,10 +507,24 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                     if active_retry:
                         action_event.update({"recovery_step_id": active_retry[0], "recovery_attempt": active_retry[1]})
                     record({"event": "action_started", **action_event})
-                    driver.action(target, action, screen)
-                    record({"event": "action_executed", **action_event})
-                    screen = driver.capture(target)
-                    save_screen(screen)
+                    try:
+                        driver.action(target, action, screen)
+                    except FocusLost as exc:
+                        screen = recover_focus(exc, step, kind, call_id)
+                        window_changed = True
+                        errors.append("实验窗口已重新确认，已丢弃此批剩余动作")
+                        break
+                    try:
+                        try:
+                            screen = driver.capture(target)
+                            action_event.update(save_screen(screen))
+                        finally:
+                            record({"event": "action_executed", **action_event})
+                    except FocusLost as exc:
+                        screen = recover_focus(exc, step, "screenshot", call_id)
+                        window_changed = True
+                        capture_recovered = True
+                        break
                     if kind not in {"screenshot", "wait"}:
                         time.sleep(0.2)
                 if status == "blocked":
@@ -399,6 +534,10 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                 if checks:
                     result["acknowledged_safety_checks"] = checks
                 results.append(result)
+                if capture_recovered:
+                    results.append({"role": "user", "content": [{"type": "input_text",
+                        "text": "上一个动作已执行，但未能立即截图确认结果。已恢复窗口并丢弃此批剩余动作；"
+                        "请根据最新截图核实，不要重放已执行动作。"}]})
                 if errors:
                     results.append({"role": "user", "content": [{"type": "input_text",
                         "text": "本地动作未执行：" + "; ".join(errors) + "。请根据最新截图重新规划，不要重复已执行动作；"
@@ -420,13 +559,22 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                 payload["tool_choice"] = "none"
                 payload["instructions"] += "\n本次仅生成用户要求的进度摘要 JSON，不调用工具，不输出 LAB_RESULT。"
                 checkpoint_pending = True
-    except (RuntimeError, ValueError) as exc:
+    except LaunchBlocked as exc:
+        status, output = "blocked", str(exc)
+        log(output)
+    except (RuntimeError, ValueError, OSError) as exc:
         status, output = "failed", str(exc)
         log(f"运行失败：{exc}")
     except KeyboardInterrupt:
         status, output = "cancelled", "用户已取消运行"
         raise
     finally:
+        if edge is not None:
+            try:
+                edge.close()
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                record({"step": 0, "event": "edge_cleanup_failed"})
+                log("无法完全关闭专用 Edge")
         record({"event": "run_finished", "status": status})
         path = report(status, name, steps, output, save_screenshots,
                       run_dir=run_dir, screenshot_names=screens)

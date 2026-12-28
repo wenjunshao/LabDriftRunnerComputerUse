@@ -6,6 +6,7 @@ from pathlib import Path
 from .config import Config, DEFAULT_PROMPT, add_experiment, experiments, redact_url
 from .documents import read
 from .foundry import FoundryClient
+from .report_view import render_log
 from .runner import demo, run
 from .windows import WindowsDriver
 
@@ -22,6 +23,7 @@ def parser() -> argparse.ArgumentParser:
     add.add_argument("--doc", action="append", default=[])
     report = subs.add_parser("report", help="查看最近一次报告，或指定报告路径")
     report.add_argument("path", nargs="?")
+    report.add_argument("--summary", action="store_true", help="以本地时间显示中文简明摘要，而不是原始 JSON")
     subs.add_parser("windows", help="列出已打开的浏览器窗口")
     doctor = subs.add_parser("doctor", help="检查 Azure CLI 用户身份或 Azure Managed Identity")
     doctor.add_argument("--auth", choices=["auto", "cli", "managed-identity"], help="指定认证方式")
@@ -93,7 +95,11 @@ def main(argv: list[str] | None = None) -> int:
                 if not reports:
                     raise ValueError("尚无报告")
                 path = reports[-1]
-            print(json.dumps(json.loads(path.read_text(encoding="utf-8")), ensure_ascii=False, indent=2))
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if args.summary:
+                print(render_log(data), end="")
+            else:
+                print(json.dumps(data, ensure_ascii=False, indent=2))
             return 0
         if args.command == "doctor":
             print(FoundryClient(config(args)).identity_check())
@@ -143,11 +149,15 @@ def main(argv: list[str] | None = None) -> int:
             if args.doc_text:
                 doc = args.doc_text if not args.doc and not item.get("doc") else doc + "\n\n" + args.doc_text
             if url:
-                print(f"实验页面：{redact_url(url)}")
+                try:
+                    safe_url = redact_url(url)
+                except ValueError:
+                    safe_url = "（URL 格式无效）"
+                print(f"实验页面：{safe_url}")
             status, path = run(config(args), driver, prompt, doc, args.name, args.window or item.get("title"),
                                url, read_only=args.read_only, confirm_each=args.confirm_each,
                                save_screenshots=args.save_screenshots)
-            print(f"{status}；报告：{path}")
+            print(f"{status}；报告：{path}；可视报告：{path.with_suffix('.html')}")
             if status != "passed":
                 data = json.loads(path.read_text(encoding="utf-8"))
                 if data.get("output"):

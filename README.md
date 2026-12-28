@@ -43,9 +43,26 @@ lab doctor
 
 为避免会话历史超过图片数量限制，程序在单个会话累计约 40 张截图时生成实验进度摘要，然后用原任务、摘要和最新截图开启新会话；步骤重试次数继续保留。摘要由模型生成，仍需依靠模型正确识别进度；若摘要无法解析或不完整，程序会停止而不是盲目重复操作。新会话不代表实验中断后可自动恢复。
 
+## 从 Skillable Studio 无人值守启动实验
+
+```powershell
+python -m pip install -e '.[launch]'
+lab run "https://labondemand.com/LabProfile/228892"
+```
+
+传入 Skillable `LabProfile` 链接会自动开启无人值守流程，无需额外开关：最大化专用 Edge，点击 **Entra ID**，按显示顺序选择微软登录网页中可见的 `@microsoft.com` 工作账号。选择账号前会在原有启动时限内重新确认同一账号，合并同一账号行的嵌套控件，并在最新坐标能命中唯一账号行时点击。真正重复的账号行或被遮挡的点击点不会自动点击；超时日志会记录最后等待原因及各原因的次数，不记录账号。只有 Skillable 在 Launch 前明确拒绝访问、且重新显示账号选择页时，才尝试下一个账号。实验主页就绪后只点击一次 **Launch**，定位并最大化打开的实验窗口，再执行实验。
+
+不读取或配置日常 Edge 用户数据，不选择其他域名的账号。仅支持网页中的账号选择器；如果 Windows 显示独立的系统账号对话框、网页没有可选账号、需要密码/MFA，或 Foundry 要求人工批准，则停止而不等待输入。直接传 `LabClient` URL 的原有流程不变。`LabProfile` 模式不支持 `--window`、`--read-only` 或 `--confirm-each`。
+
+如果指定实验主页已经显示唯一可点击的 **Launch**，优先直接启动，即使另有微软登录标签页。真实运行结束后会生成中文简明日志 `run.log`：先显示结果、问题汇总和动作计数，再列出启动、重试、失焦等关键事件，不逐条打印点击和等待，也不展示账号、动作输入值、页面 URL 或自由文本备注。日志和 HTML 报告按生成机器的系统时区显示时间，并标注 UTC 偏移。原始 `events.jsonl` 实时追加，和 `report.json` 一样保留 UTC 时间供程序分析。`report.json` 的 `issues` 按类别汇总问题，`startup` 保留启动页诊断和主机名（不包含 URL 路径、查询参数或用户信息）。
+
+使用 LabProfile 启动的实验如果 Edge 失焦，每次运行最多自动恢复 3 次：验证仍是本次启动的原标签页和实验客户端 URL，获取前台截图并丢弃当前批次剩余动作，不重放旧坐标。如果实验标签页被关闭、替换或 URL 已变化，宁可停止也不接管另一个会话。普通等待不要求窗口处于前台，但鼠标、键盘和桌面截图仍检查目标窗口。手动选窗的运行不自动抢回焦点。
+
+排查失焦时可用 `lab run "<实验 URL>" --save-screenshots`。简明日志和 HTML 关键时间线以同一个失焦事件编号关联检测和恢复，记录目标与前台 HWND，以及能读取到的进程名、PID、窗口类和所属窗口，不记录窗口标题。专用 Edge 的目标 URL 仅显示站点和 `/LabClient/` 路由，隐藏会话路径、查询参数和片段；不能可靠获取的前台 URL 标为未知。`--save-screenshots` 关联失焦前最后一张有效目标截图、恢复后第一张有效目标截图及采集时间；没有可用截图时不会补拍抢焦窗口或整个桌面。诊断记录不会加入模型请求，旧报告不会补齐未采集的证据。
+
 ## Foundry 认证
 
-默认模型与部署均为 `gpt-6.1-terra`。默认使用 Azure AI Foundry Responses v1 端点：`https://aif-labrunner-prod-wus3.cognitiveservices.azure.com/openai/v1/responses`。可用 `--endpoint`、`--model`（或 `--deployment`）覆盖。`--agent` 仅可配合现有 Foundry 项目端点使用已存在的 Agent，不会自动创建。使用 OpenAI 原生 Responses API 与 `computer` 工具；不使用 Playwright、浏览器 DOM 或虚拟机内 DOM。
+默认模型与部署均为 `gpt-6.1-terra`。默认使用 Azure AI Foundry Responses v1 端点：`https://aif-labrunner-prod-wus3.cognitiveservices.azure.com/openai/v1/responses`。可用 `--endpoint`、`--model`（或 `--deployment`）覆盖。`--agent` 仅可配合现有 Foundry 项目端点使用已存在的 Agent，不会自动创建。使用 OpenAI 原生 Responses API 与 `computer` 工具；不使用 Playwright，也不读取虚拟机内 DOM。LabProfile 启动和窗口重新确认会通过 CDP 读取外层 Edge 页面。
 
 - 本地 Windows 默认使用当前 Azure CLI 登录身份（`az login`），不要求本机是 Azure VM，也不要求你手动提供密钥。运行 `lab doctor` 检查；若没有登录，先运行 `az login`，再重试。
 - Azure 主机自动使用 Managed Identity；也可用 `--auth managed-identity` 强制选择。需要显式本地用户身份时使用 `--auth cli`。不使用 API Key、客户端密钥或服务主体密钥。
@@ -53,7 +70,9 @@ lab doctor
 - 用户分配身份可设置 `AZURE_CLIENT_ID`；系统分配身份不设置。运行身份需要相应的 Foundry 权限；网关与本地桥接的认证是不同边界。
 - `lab demo` 不调用 Foundry：打开自带的本地双栏页面，用真实 Windows 鼠标点击按钮，并核验绿色成功标记。它是可在没有 Azure 身份时运行的演示，不冒充真实模型运行。
 
-报告保存在 `runs/`，可用 `lab report` 查看最近一次；状态为 `passed`、`failed`、`blocked` 或 `cancelled`。真实模式要求模型返回 `LAB_RESULT` 及可见证据，不能只说“完成”。`lab capture --window "标题" --output capture.png` 可只截图。命名实验保存在被 Git 忽略的 `labs.local.json`，其中的实验链接若含令牌不要提交。没有实际的实验链接或运行身份时，不会声称已操作用户实验。
+报告保存在 `runs/`。人工查看请打开运行目录里的 `report.html`，默认显示关键时间线和恢复备注，可展开完整操作时间线。`lab report` 仍输出 JSON；`lab report --summary [报告路径]` 可直接查看最新或指定报告的中文简报，包括旧报告，无需重新运行。传 `--save-screenshots` 时，完整时间线会显示动作后的真实 PNG 缩略图，点击可打开原图；JSON 的 `screenshot` 是相对于报告目录的文件路径，原有 `screenshot_sha256` 仍表示动作前画面的指纹。未启用截图保存时不会写入图片。实验状态为 `passed`、`failed`、`blocked` 或 `cancelled`。真实模式要求模型返回 `LAB_RESULT` 及可见证据，不能只说“完成”。`lab capture --window "标题" --output capture.png` 可只截图。命名实验保存在被 Git 忽略的 `labs.local.json`，其中的实验链接若含令牌不要提交。没有实际的实验链接或运行身份时，不会声称已操作用户实验。
+
+真实运行的实时终端消息会在每轮 Foundry 响应后显示工具调用数、输入、输出、本轮合计、已记录的累计 Token 以及可用的缓存输入量；缺少用量或未收到响应时明确标为未知。`run.log` 和 `report.html` 会汇总 Foundry 返回的输入、输出及总 Token，并显示输入占比、峰值轮次和用量覆盖情况。`events.jsonl` 和 `report.json` 的 `foundry_request` 事件保留逐轮用量与请求阶段，不复制请求正文、截图或鉴权凭据。缓存输入和推理输出是细分项，不重复计入总量。请求计数指运行器调用次数，不包含 SDK 内部重试次数；无响应或响应未提供用量时记为未知而不是零。没有用量记录的旧报告无法回算实际 Token。
 
 ## 文档入口
 
