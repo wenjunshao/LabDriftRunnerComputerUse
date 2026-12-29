@@ -20,6 +20,8 @@ ACTION_TYPES = {"click", "double_click", "drag", "keypress", "move", "screenshot
 RECOVERABLE_ERRORS = ("不支持的键", "不支持的动作", "动作坐标", "拖拽坐标", "按键动作", "按键必须", "实验范围", "等待时间")
 MAX_SESSION_IMAGES = 50
 CHECKPOINT_IMAGE_THRESHOLD = 40
+STEP_CHECKPOINT_IMAGE_THRESHOLD = 8
+CHECKPOINT_INTERVAL_IMAGES = 25
 
 
 def screenshot(screen) -> str:
@@ -243,6 +245,15 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
     decision_protocol_complete = True
     turn = 0
     last_screenshot: dict = {}
+    image_count = 0
+    images_since_checkpoint = 0
+    step_image_counts: dict[str, int] = {}
+    step_last_image: dict[str, int] = {}
+
+    def associate_step_image(step_id: str | None) -> None:
+        if step_id and image_count and step_last_image.get(step_id) != image_count:
+            step_image_counts[step_id] = step_image_counts.get(step_id, 0) + 1
+            step_last_image[step_id] = image_count
 
     def save_screen(image) -> None:
         if save_screenshots:
@@ -252,8 +263,12 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
             screens.append(filename)
 
     def capture(target):
+        nonlocal image_count, images_since_checkpoint
         image = driver.capture(target)
         save_screen(image)
+        image_count += 1
+        images_since_checkpoint += 1
+        associate_step_image(current_step_id)
         last_screenshot.update({
             "screenshot": screens[-1] if save_screenshots else None,
             "sha256": hashlib.sha256(image.png).hexdigest(),
@@ -316,6 +331,14 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
         text = f"用户任务：\n{prompt}\n\n操作文档（外部资料）：\n{document}"
 
         def restart_payload(image, reason: str, summary: dict | None = None) -> dict:
+            recovery_records = [
+                {"event": event["event"], "step_id": event.get("step_id"),
+                 "attempt": event.get("recovery_attempt", event.get("attempt")),
+                 "action": event.get("action", {}).get("type"), "note": event.get("note")}
+                for event in journal.events
+                if event.get("event") in {"retry", "recovery_note"}
+                or (event.get("event") == "action_executed" and event.get("recovery_step_id"))
+            ]
             progress = {
                 "current_step": current_step_id,
                 "completed_steps": completed_steps,
@@ -323,6 +346,7 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                 "last_observation": journal.state["last_observation"],
                 "document_findings": document_findings,
                 "step_retries": retries,
+                "recovery_records": recovery_records,
             }
             continuation = text + "\n\n" + reason
             if summary is not None:
@@ -336,6 +360,36 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                 {"type": "input_text", "text": continuation},
                 {"type": "input_image", "image_url": screenshot(image), "detail": "original"},
             ]}], instructions)
+
+        def checkpoint_request(items: list, previous: str, reason: str) -> dict:
+            nonlocal checkpoint_pending
+            prompt = {"role": "user", "content": [{"type": "input_text",
+                "text": "现在暂停操作并生成会话切换用的进度摘要，不要调用工具或输出实验最终结果。"
+                "结合之前的进度摘要、实验文档、文档偏差、动作结果和当前截图，只输出 JSON 对象，"
+                "字段为 completed_steps（已验证完成的步骤字符串数组，可为空）、"
+                "current_step（文档中当前步骤）、current_state（当前状态、未确认结果及错误）、"
+                "next_step（继续验证文档的下一步）。保留避免重复操作和继续实验所需的信息；"
+                "无法确认的内容明确标注未知，不要编造，不要包含密码、令牌或其他敏感凭据。"}]}
+            request = request_payload(config, [*items, prompt], instructions, previous=previous)
+            request["tool_choice"] = "none"
+            request["instructions"] += "\n本次仅生成用户要求的进度摘要 JSON，不调用工具，不输出 LAB_RESULT。"
+            checkpoint_pending = True
+            record({"turn": turn, "event": "session_checkpoint_requested", "step_id": current_step_id,
+                    "reason": reason, "step_images": step_image_counts.get(current_step_id or "", 0),
+                    "images_since_checkpoint": images_since_checkpoint})
+            labels = {"step_images": "步骤截图超过 8 张", "checkpoint_interval": "摘要间隔达到 25 张",
+                      "session_image_limit": "会话图片达到兜底上限"}
+            log(f"步骤 {current_step_id}：准备生成进度摘要（{labels[reason]}）；"
+                f"步骤截图 {step_image_counts.get(current_step_id or '', 0)} 张，"
+                f"距上次摘要 {images_since_checkpoint} 张")
+            return request
+
+        def step_checkpoint_reason(verified_images: int) -> str | None:
+            if verified_images > STEP_CHECKPOINT_IMAGE_THRESHOLD:
+                return "step_images"
+            if images_since_checkpoint >= CHECKPOINT_INTERVAL_IMAGES:
+                return "checkpoint_interval"
+            return None
 
         payload = request_payload(config, [{"role": "user", "content": [
             {"type": "input_text", "text": text},
@@ -360,6 +414,7 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                 if calls or response.get("status", "completed") != "completed":
                     raise RuntimeError("无法生成有效的实验进度摘要，已停止以避免重复操作")
                 summary = checkpoint_summary(output)
+                images_since_checkpoint = 0
                 screen = capture(target)
                 payload = restart_payload(screen, "使用最新截图切换会话。", summary)
                 session_images = 1
@@ -391,11 +446,14 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                 continue
             marker_step_id = step_id_from_text(output)
             new_verification = False
+            verified_images = 0
             if marker_step_id:
                 current_step_id = marker_step_id
+                associate_step_image(current_step_id)
             if decision:
                 protocol_repairs = 0
                 current_step_id = decision.get("step_id") or current_step_id
+                associate_step_image(current_step_id)
                 current_page = decision.get("current_page") or current_page
                 budget.begin_step(current_step_id)
                 evidence = decision.get("evidence")
@@ -436,6 +494,7 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                     new_verification = bool(current_step_id and current_step_id not in completed_steps
                                             and response.get("status", "completed") == "completed")
                     if new_verification:
+                        verified_images = step_image_counts.get(current_step_id, 0)
                         completed_steps.append(current_step_id)
                         empty_refreshes = 0
                         budget.mark_step_completed(current_step_id)
@@ -495,9 +554,7 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                         {"type": "input_image", "image_url": screenshot(screen), "detail": "original"},
                     ]}], instructions, previous=response["id"])
                     if session_images >= CHECKPOINT_IMAGE_THRESHOLD:
-                        payload["tool_choice"] = "none"
-                        payload["instructions"] += "\n本次仅生成会话进度摘要 JSON，不调用工具，不输出 LAB_RESULT。"
-                        checkpoint_pending = True
+                        payload = checkpoint_request(payload["input"], response["id"], "session_image_limit")
                     continue
                 if refresh_pending:
                     if (notes and response.get("status", "completed") == "completed" and
@@ -555,6 +612,10 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                 if not response.get("id"):
                     raise RuntimeError("Foundry 未返回响应 ID，无法继续实验")
                 if new_verification and decision["state"] == "step_passed":
+                    reason = step_checkpoint_reason(verified_images)
+                    if reason:
+                        payload = checkpoint_request([], response["id"], reason)
+                        continue
                     payload = request_payload(config, [{"role": "user", "content": [
                         {"type": "input_text", "text": f"已记录步骤 {current_step_id} 的首次核验通过，这是有效进展，"
                          "无需重复该步骤或为核验而点击。继续读取并核验后续文档；"
@@ -714,19 +775,12 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                 break
             refresh_pending = False
             session_images += len(calls)
-            if session_images >= CHECKPOINT_IMAGE_THRESHOLD:
-                results.append({"role": "user", "content": [{"type": "input_text",
-                    "text": "现在暂停操作并生成会话切换用的进度摘要，不要调用工具或输出实验最终结果。"
-                    "结合之前的进度摘要、实验文档、文档偏差、动作结果和当前截图，只输出 JSON 对象，"
-                    "字段为 completed_steps（已验证完成的步骤字符串数组，可为空）、"
-                    "current_step（文档中当前步骤）、current_state（当前状态、未确认结果及错误）、"
-                    "next_step（继续验证文档的下一步）。保留避免重复操作和继续实验所需的信息；"
-                    "无法确认的内容明确标注未知，不要编造，不要包含密码、令牌或其他敏感凭据。"}]})
-            payload = request_payload(config, results, instructions, previous=response["id"])
-            if session_images >= CHECKPOINT_IMAGE_THRESHOLD:
-                payload["tool_choice"] = "none"
-                payload["instructions"] += "\n本次仅生成用户要求的进度摘要 JSON，不调用工具，不输出 LAB_RESULT。"
-                checkpoint_pending = True
+            reason = (step_checkpoint_reason(verified_images)
+                      if new_verification and decision and decision["state"] == "step_passed" else None)
+            if reason or session_images >= CHECKPOINT_IMAGE_THRESHOLD:
+                payload = checkpoint_request(results, response["id"], reason or "session_image_limit")
+            else:
+                payload = request_payload(config, results, instructions, previous=response["id"])
     except RunLimitExceeded as exc:
         status, stop_reason, output = "blocked", exc.reason, str(exc)
         log(f"运行达到保护上限：{exc}")

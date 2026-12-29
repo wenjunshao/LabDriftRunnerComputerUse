@@ -1029,6 +1029,188 @@ class ProtocolTests(unittest.TestCase):
             self.assertIn("previous_response_id", sent[0])
             self.assertEqual(sent[0]["input"][0]["type"], "computer_call_output")
 
+    def test_step_checkpoint_requires_more_than_eight_screenshots(self):
+        for captures, expected in ((7, False), (8, True)):
+            with self.subTest(captures=captures), tempfile.TemporaryDirectory() as temp:
+                captured = [0]
+                def capture(window):
+                    captured[0] += 1
+                    return replace(self.screen, png=f"image-{captured[0]}".encode())
+                driver = SimpleNamespace(select=lambda title: self.window, focus=lambda window: None,
+                                         capture=capture,
+                                         action=lambda window, action, screen: None)
+                responses = []
+                for index in range(captures):
+                    response = screenshot_call(f"image-{index}")
+                    response["output"].insert(0, {"type": "message", "content": [{"type": "output_text",
+                        "text": 'LAB_DECISION: {"state":"acting","step_id":"step-1","evidence":"working"}'}]})
+                    responses.append(response)
+                responses.append({"id": "verified", "output_text":
+                    'LAB_DECISION: {"state":"step_passed","step_id":"step-1","evidence":"verified"}'})
+                if expected:
+                    responses.append({"id": "summary", "output_text": json.dumps({
+                        "completed_steps": ["step-1"], "current_step": "step-1",
+                        "current_state": "verified", "next_step": "continue"})})
+                responses.append({"id": "done", "output_text":
+                    'LAB_DECISION: {"state":"completed","step_id":"step-2","evidence":"finished"}\n'
+                    'LAB_RESULT: PASSED'})
+                with patch("lab_runner.runner.FoundryClient") as client, \
+                     patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+                     patch("lab_runner.runner.log"):
+                    client.return_value.request.side_effect = responses
+                    status, path = run(Config(), driver, "task", "document")
+                    self.assertEqual(status, "passed")
+                    payloads = [call.args[0] for call in client.return_value.request.call_args_list]
+                    summaries = [payload for payload in payloads if payload.get("tool_choice") == "none"]
+                    self.assertEqual(len(summaries), int(expected))
+                    events = [json.loads(line) for line in
+                              (path.parent / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+                    requests = [event for event in events if event["event"] == "session_checkpoint_requested"]
+                    if expected:
+                        self.assertEqual((requests[0]["reason"], requests[0]["step_images"]), ("step_images", 9))
+                        self.assertEqual(summaries[0]["previous_response_id"], "verified")
+                        restart = payloads[payloads.index(summaries[0]) + 1]
+                        self.assertNotIn("previous_response_id", restart)
+                        self.assertIn('"completed_steps": ["step-1"]', restart["input"][0]["content"][0]["text"])
+                        encoded = base64.b64encode(f"image-{captured[0]}".encode()).decode()
+                        self.assertEqual(restart["input"][0]["content"][1]["image_url"],
+                                         f"data:image/png;base64,{encoded}")
+                    else:
+                        self.assertEqual(requests, [])
+
+    def test_checkpoint_interval_counts_screenshots_across_steps(self):
+        for last_count, expected in ((5, False), (6, True)):
+            with self.subTest(last_count=last_count), tempfile.TemporaryDirectory() as temp:
+                driver = SimpleNamespace(select=lambda title: self.window, focus=lambda window: None,
+                                         capture=lambda window: self.screen,
+                                         action=lambda window, action, screen: None)
+                responses = []
+                for step, count in enumerate((6, 6, 6, last_count)):
+                    for index in range(count):
+                        response = screenshot_call(f"image-{step}-{index}")
+                        response["output"].insert(0, {"type": "message", "content": [{
+                            "type": "output_text", "text": "LAB_DECISION: " + json.dumps({
+                                "state": "acting", "step_id": f"step-{step}", "evidence": "working"})}]})
+                        responses.append(response)
+                    responses.append({"id": f"verified-{step}", "output_text": "LAB_DECISION: " + json.dumps({
+                        "state": "step_passed", "step_id": f"step-{step}", "evidence": "verified"})})
+                if expected:
+                    responses.append({"id": "summary", "output_text": json.dumps({
+                        "completed_steps": [], "current_step": "step-3",
+                        "current_state": "verified", "next_step": "continue"})})
+                responses.append({"id": "done", "output_text":
+                    'LAB_DECISION: {"state":"completed","step_id":"step-4","evidence":"finished"}\n'
+                    'LAB_RESULT: PASSED'})
+                with patch("lab_runner.runner.FoundryClient") as client, \
+                     patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+                     patch("lab_runner.runner.log"):
+                    client.return_value.request.side_effect = responses
+                    status, path = run(Config(), driver, "task", "document")
+                    self.assertEqual(status, "passed")
+                    events = [json.loads(line) for line in
+                              (path.parent / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+                    requests = [event for event in events if event["event"] == "session_checkpoint_requested"]
+                    self.assertEqual(len(requests), int(expected))
+                    if expected:
+                        self.assertEqual(requests[0]["reason"], "checkpoint_interval")
+                        self.assertEqual(requests[0]["images_since_checkpoint"], 25)
+                        payload = next(call.args[0] for call in client.return_value.request.call_args_list
+                                       if call.args[0].get("tool_choice") == "none")
+                        self.assertEqual(payload["previous_response_id"], "verified-3")
+
+    def test_step_checkpoint_preserves_tool_results_recovery_and_budget(self):
+        driver = SimpleNamespace(select=lambda title: self.window, focus=lambda window: None,
+                                 capture=lambda window: self.screen,
+                                 action=lambda window, action, screen: None)
+        mismatch = {"id": "mismatch", "output_text": "LAB_DECISION: " + json.dumps({
+            "state": "document_mismatch", "step_id": "step-1", "evidence": "unexpected screen",
+            "document_issue": {"category": "stale_instruction", "expected": "old",
+                               "observed": "new", "suggested_correction": "update"}})}
+        blocked = {"id": "blocked", "output_text":
+                   'LAB_DECISION: {"state":"blocked","step_id":"step-1","evidence":"needs repair"}'}
+        recovery = {"id": "repair", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text":
+                'LAB_DECISION: {"state":"recovering","step_id":"step-1","evidence":"repair"}\n'
+                'LAB_RECOVERY_NOTE: adjusted the visible setting'}]},
+            {"type": "computer_call", "call_id": "repair-call",
+             "actions": [{"type": "click", "x": 2, "y": 2}]}]}
+        verified = {"id": "verified", "output": [
+            {"type": "message", "content": [{"type": "output_text", "text":
+                'LAB_DECISION: {"state":"step_passed","step_id":"step-1","evidence":"repaired"}'}]},
+            {"type": "computer_call", "call_id": "next-call",
+             "actions": [{"type": "click", "x": 1, "y": 1}]},
+            {"type": "computer_call", "call_id": "view-call",
+             "actions": [{"type": "screenshot"}]}]}
+        summary = {"id": "summary", "output_text": json.dumps({
+            "completed_steps": [], "current_step": "step-1", "current_state": "repaired",
+            "next_step": "continue"})}
+        extra_action = {"id": "extra", "output": [{"type": "computer_call", "call_id": "extra-call",
+                       "actions": [{"type": "click", "x": 1, "y": 1}]}]}
+        responses = [mismatch, blocked, screenshot_call("refresh"), recovery]
+        responses += [screenshot_call(f"observe-{i}") for i in range(6)]
+        responses += [verified, summary, extra_action]
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.runner.log"):
+            client.return_value.request.side_effect = responses
+            status, path = run(Config(), driver, "task", "document", limits=RunLimits(max_actions=2))
+            self.assertEqual(status, "blocked")
+            data = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(data["stop_reason"], "budget_exhausted")
+            self.assertEqual(data["action_count"], 2)
+            self.assertEqual(data["document_audit"]["findings"][0]["observed"], "new")
+            payloads = [call.args[0] for call in client.return_value.request.call_args_list]
+            summary_index = next(i for i, payload in enumerate(payloads) if payload.get("tool_choice") == "none")
+            self.assertEqual(payloads[summary_index]["previous_response_id"], "verified")
+            self.assertEqual([item["call_id"] for item in payloads[summary_index]["input"]
+                              if item.get("type") == "computer_call_output"], ["next-call", "view-call"])
+            restart = payloads[summary_index + 1]
+            self.assertNotIn("previous_response_id", restart)
+            progress = restart["input"][0]["content"][0]["text"]
+            self.assertIn('"completed_steps": ["step-1"]', progress)
+            self.assertIn('"step-1": 1', progress)
+            self.assertIn("adjusted the visible setting", progress)
+            self.assertIn('"action": "click"', progress)
+            self.assertIn('"observed": "new"', progress)
+
+    def test_checkpoint_interval_resets_after_summary_not_protocol_repair(self):
+        driver = SimpleNamespace(select=lambda title: self.window, focus=lambda window: None,
+                                 capture=lambda window: self.screen,
+                                 action=lambda window, action, screen: None)
+        responses = []
+        for step, count in enumerate((6, 6, 5, 6, 6, 6, 6, 6)):
+            for index in range(count):
+                response = screenshot_call(f"image-{step}-{index}")
+                response["output"].insert(0, {"type": "message", "content": [{
+                    "type": "output_text", "text": "LAB_DECISION: " + json.dumps({
+                        "state": "acting", "step_id": f"step-{step}", "evidence": "working"})}]})
+                responses.append(response)
+            responses.append({"id": f"verified-{step}", "output_text": "LAB_DECISION: " + json.dumps({
+                "state": "step_passed", "step_id": f"step-{step}", "evidence": "verified"})})
+            if step == 1:
+                responses.append({"id": "invalid", "output_text":
+                    'LAB_DECISION: {"state":"acting"}\nLAB_DECISION: {"state":"uncertain"}'})
+            if step in (3, 7):
+                responses.append({"id": f"summary-{step}", "output_text": json.dumps({
+                    "completed_steps": [], "current_step": f"step-{step}",
+                    "current_state": "verified", "next_step": "continue"})})
+        responses.append({"id": "done", "output_text":
+            'LAB_DECISION: {"state":"completed","step_id":"step-8","evidence":"finished"}\n'
+            'LAB_RESULT: PASSED'})
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.runner.log"):
+            client.return_value.request.side_effect = responses
+            status, path = run(Config(), driver, "task", "document")
+            self.assertEqual(status, "passed")
+            events = [json.loads(line) for line in
+                      (path.parent / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+            requests = [event for event in events if event["event"] == "session_checkpoint_requested"]
+            self.assertEqual([(event["reason"], event["images_since_checkpoint"]) for event in requests],
+                             [("checkpoint_interval", 25), ("checkpoint_interval", 25)])
+            self.assertEqual([event["step_id"] for event in requests], ["step-3", "step-7"])
+            self.assertTrue(any(event["event"] == "decision_protocol_error" for event in events))
+
     def test_invalid_checkpoint_stops_without_starting_new_session(self):
         class Driver:
             def select(self, title):
