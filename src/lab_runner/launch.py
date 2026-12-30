@@ -5,7 +5,12 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 
+from .runtime import DEFAULT_BUILD_TIMEOUT_SECONDS
+from .edge import EdgeCommandTimeout
+
+
 STUDIO = {"labondemand.com", "www.labondemand.com"}
+CLIENT_HOSTS = STUDIO | {"labclient.labondemand.com"}
 SIGN_IN = STUDIO | {"login.labondemand.com", "login.skillable.com", "identity.skillable.com",
                     "learnondemandsystemsb2c.b2clogin.com"}
 MICROSOFT = "login.microsoftonline.com"
@@ -30,8 +35,11 @@ def profile_id(url):
 
 
 def is_client(url):
-    return host(url) in STUDIO | {"labclient.labondemand.com"} and bool(
-        re.match(r"^/LabClient/[^/]+", urlsplit(url).path, re.I))
+    return host(url) in CLIENT_HOSTS and bool(re.match(r"^/LabClient/[^/]+", urlsplit(url).path, re.I))
+
+
+def is_setup(url):
+    return host(url) in CLIENT_HOSTS and bool(re.fullmatch(r"/setup/[^/]+/?", urlsplit(url).path, re.I))
 
 
 PAGE_STATE = r"""(() => {
@@ -92,10 +100,18 @@ def eligible_accounts(controls, attempted):
     return list(choices.values())
 
 
-def launch(edge, url, log, record, timeout=90):
+def launch(edge, url, log, record, timeout=90, *, build_timeout=DEFAULT_BUILD_TIMEOUT_SECONDS):
     expected = profile_id(url)
     source = edge.tab_id
-    edge.command("Page.navigate", url=url)
+
+    def navigate():
+        try:
+            edge.command("Page.navigate", url=url)
+        except EdgeCommandTimeout:
+            record({"step": 0, "event": "navigation_ack_timeout"})
+            log("未及时收到导航回执，将在启动时限内继续观察页面，不重复导航")
+
+    navigate()
     deadline = time.monotonic() + timeout
     attempted = set()
     selected = provider_clicked = False
@@ -111,7 +127,7 @@ def launch(edge, url, log, record, timeout=90):
             record({"step": 0, "event": reason})
             last_picker_wait = reason
 
-    def observe(page_type, launch_found, tabs=()):
+    def observe(page_type, launch_found, tabs=(), *, client=None):
         nonlocal last
         hosts = set()
         browser_error_page = False
@@ -125,6 +141,8 @@ def launch(edge, url, log, record, timeout=90):
                 continue
         state = {"page_type": page_type, "launch_found": launch_found,
                  "hostnames": sorted(hosts), "browser_error_page": browser_error_page}
+        if client is not None:
+            state["client"] = client
         if state != last:
             record({"step": 0, "event": "startup_observation", **state})
             last = state
@@ -159,7 +177,8 @@ def launch(edge, url, log, record, timeout=90):
             record({"step": 0, "event": "launch_attempt"})
             click(edge, button)
             record({"step": 0, "event": "launch_clicked"})
-            client_url = wait_client(edge, tab["id"], {t["id"] for t in tabs}, observe=observe)
+            client_url = wait_client(edge, tab["id"], {t["id"] for t in tabs}, build_timeout=build_timeout,
+                                     observe=observe, record=record, log=log)
             record({"step": 0, "event": "lab_client_ready"})
             return client_url
         observe("microsoft_sign_in" if auth else "lab_profile" if profiles else
@@ -213,7 +232,7 @@ def launch(edge, url, log, record, timeout=90):
                     record({"step": 0, "event": "entra_account_denied", "index": len(attempted)})
                     if edge.tab_id != source:
                         edge.attach(source)
-                    edge.command("Page.navigate", url=url)
+                    navigate()
                     continue
                 if not provider_clicked and not selected:
                     button = unique(state["controls"], r"(?:(?:Sign in|Continue) with )?(?:Microsoft )?Entra ID")
@@ -231,24 +250,84 @@ def launch(edge, url, log, record, timeout=90):
     raise LaunchBlocked("等待实验主页的 Launch 超时；请查看报告中的 startup 页面诊断")
 
 
-def wait_client(edge, source, before, timeout=120, *, observe=None):
+def wait_client(edge, source, before, timeout=120, *, ready_timeout=300,
+                build_timeout=DEFAULT_BUILD_TIMEOUT_SECONDS, observe=None, record=None, log=None):
     deadline = time.monotonic() + timeout
+    phase = "discovery"
+    switched = False
     while time.monotonic() < deadline:
         pages = edge.tabs()
-        tabs = [t for t in pages if (t["id"] == source or t["id"] not in before) and is_client(t["url"])]
-        if observe is not None:
-            observe("lab_client" if tabs else "waiting_for_lab_client", True, pages)
-        if len(tabs) > 1:
-            raise LaunchBlocked("Launch 后出现多个实验页面，未继续操作")
-        if tabs:
+        if not switched:
+            new_pages = [tab for tab in pages if tab["id"] not in before and tab["id"] != source]
+            if len(new_pages) == 1:
+                new_tab_id = new_pages[0]["id"]
+                if edge.tab_id != new_tab_id:
+                    edge.attach(new_tab_id)
+                edge.command("Page.bringToFront")
+                switched = True
+                if record is not None:
+                    record({"step": 0, "event": "launch_tab_foregrounded"})
+        tabs = []
+        setup_count = 0
+        diagnostics = []
+        for tab in pages:
+            hostname = host(tab["url"])
+            if hostname not in CLIENT_HOSTS:
+                continue
+            origin = "source" if tab["id"] == source else "existing" if tab["id"] in before else "new"
+            matches = is_client(tab["url"])
+            setup = is_setup(tab["url"])
+            diagnostics.append((hostname, origin, matches, setup))
+            if origin != "existing":
+                if matches:
+                    tabs.append(tab)
+                elif setup:
+                    setup_count += 1
+
+        state = None
+        if len(tabs) > 1 or (not tabs and setup_count > 1):
+            status = "ambiguous"
+        elif tabs:
+            if phase != "readiness":
+                phase = "readiness"
+                deadline = time.monotonic() + ready_timeout
             state = state_for(edge, tabs[0], is_client)
-            if state:
-                if any(DENIED.match(state[key].strip()) for key in ("title", "first")):
-                    raise LaunchBlocked("实验客户端拒绝访问，未再次点击 Launch")
-                if state["ready"]:
-                    return state["url"]
-        time.sleep(0.25)
-    raise LaunchBlocked("未确认实验客户端已打开，未再次点击 Launch")
+            if not state:
+                status = "unconfirmed"
+            elif any(DENIED.match(state[key].strip()) for key in ("title", "first")):
+                status = "denied"
+            else:
+                status = "ready" if state["ready"] else "loading"
+        elif setup_count:
+            status = "building"
+            if phase == "discovery":
+                phase = "build"
+                deadline = time.monotonic() + build_timeout
+                if log is not None:
+                    log(f"已识别实验构建页，最多等待 {build_timeout:g} 秒进入客户端，不会再次点击 Launch")
+        else:
+            status = "build_page_missing" if phase == "build" else "no_candidate"
+
+        if observe is not None:
+            observe("lab_client" if tabs else "waiting_for_lab_client", True, pages, client={
+                "state": status,
+                "timeout_seconds": {"discovery": timeout, "build": build_timeout, "readiness": ready_timeout}[phase],
+                "tabs": [{"host": hostname, "origin": origin, "matches_client_path": matches,
+                          "matches_setup_path": setup}
+                         for hostname, origin, matches, setup in sorted(diagnostics)],
+            })
+        if status == "ambiguous":
+            raise LaunchBlocked("Launch 后出现多个实验页面，未继续操作")
+        if status == "denied":
+            raise LaunchBlocked("实验客户端拒绝访问，未再次点击 Launch")
+        if status == "ready":
+            return state["url"]
+        time.sleep(1 if phase == "build" else 0.25)
+    if phase == "readiness":
+        raise LaunchBlocked(f"已识别实验客户端页面，但在 {ready_timeout:g} 秒内未确认就绪，未再次点击 Launch")
+    if phase == "build":
+        raise LaunchBlocked(f"已识别实验构建页，但在 {build_timeout:g} 秒内未进入实验客户端，未再次点击 Launch")
+    raise LaunchBlocked(f"Launch 后 {timeout:g} 秒内未识别到本次实验客户端页面，未再次点击 Launch")
 
 
 def recover_client_window(edge, driver, client_url, client_tab_id):

@@ -1,86 +1,120 @@
 # 架构设计
 
-## 1. 系统边界
+## 1. 目标与边界
 
-| 边界 | 职责 | 不承担的职责 |
-|---|---|---|
-| Windows 本地 CLI / 浏览器桥接 | 找到已打开的浏览器；捕获可见画面；执行外层鼠标键盘事件；报告窗口状态 | 不访问远程 VM 内部 DOM、进程或文件系统 |
-| 远程实验 VM | 在左侧视频或桌面区域显示 VM；接受外层鼠标键盘事件 | 不要求项目直连 VM；不把外层浏览器 DOM 当作 VM DOM |
-| 右侧实验文档 | 提供步骤、前置条件、分支与预期结果 | 不允许覆盖项目安全规则或授权 |
-| Azure 托管的 Foundry 调用组件 | 如需，使用 Managed Identity 调用 Foundry；持有或传递工具调用上下文 | 不直接控制当前 Windows 桌面；不持久保存浏览器凭据 |
-| Azure Microsoft Foundry | GPT-6 理解画面与步骤，提出 `computer_call` 动作 | 不提供电脑，不执行动作，不验证实验是否真实通过 |
+Lab Drift Runner 在隔离沙盒中按实验操作文档执行任务，并通过可见画面验证文档是否准确。实验操作即使失败也属于审计证据；发现文档偏差时，AI 记录差异、提出修订建议，并可在有限预算内尝试沙盒恢复。
 
-默认采用 **Python 本地 CLI + Windows 浏览器桥接 + Foundry 视觉决策**。不把当前 Copilot/VS Code 的 Computer Use 工具当作 Python 项目运行时依赖。
+| 组件 | 职责 |
+|---|---|
+| Python CLI / 运行器 | 读取实验配置，维护步骤状态、时间和动作预算，执行动作，保存日志和报告 |
+| Windows 桌面驱动 | 通过桌面截图观察实验页面，通过外层鼠标/键盘事件操作远程 VM |
+| Foundry Computer Use | 根据文档和截图判断状态，提出动作、等待时长、偏差说明及建议修订 |
+| 本地运行目录 | 保存事件历史、当前状态快照、最终报告和用户显式允许保存的截图 |
+| 实验文档 | 本次验证的对象；原件只读，不由运行器自动覆盖 |
 
-实验入口只要求 URL：`lab run --url "https://实验链接"` 或 `lab run "https://实验链接"`。没有提示词或本地文档时，运行器使用默认任务：读取右侧 Instructions、按需点击 Next 翻页，并在左侧远程 VM 执行。当前默认模型与部署均为 `gpt-6.1-terra`，模型端点为 `https://aif-labrunner-prod-wus3.cognitiveservices.azure.com/openai/v1/responses`。`FOUNDRY_ENDPOINT` 与 `FOUNDRY_DEPLOYMENT` 可显式覆盖；项目端点仍可通过 `--endpoint` 显式选择。
+不使用 Playwright、Selenium 或远程 VM 文件系统接口，不读取或注入远程 VM 内的 DOM。LabProfile 启动与失焦恢复仅通过 CDP 检查专用 Edge 的外层页面与原实验标签页；失焦恢复不重置步骤预算，也不重放剩余动作。VM 内实验文件可以通过可见界面查看或修改；截图是实验操作与结果核验的 UI 证据。看不见的后台状态必须报告为未知，不能推断为成功。
 
-## 2. Foundry 认证架构
+## 2. 运行数据流
 
-**本地 Windows 可用 Azure CLI 用户身份；Azure 主机和网关使用 Managed Identity。** 不使用 API Key、客户端密钥或服务主体密钥；不在 Windows 本地配置 Foundry 凭据。默认 `auto` 在本机优先选择 `AzureCliCredential`；Azure 主机检测到身份端点后选择 `ManagedIdentityCredential`。系统分配身份不指定客户端 ID，用户分配身份明确配置客户端 ID；客户端 ID 不是密钥。可通过 `--auth cli` 或 `--auth managed-identity` 显式选择。
+```text
+加载实验文档、运行预算
+          ↓
+捕获初始截图 → AI 判断当前文档步骤和画面状态
+          ↓
+    Python 策略检查
+    ├─ action：校验步骤上下文、坐标和剩余预算后执行
+    ├─ loading：按 AI 建议等待，但受 Python 上限约束
+    ├─ document_mismatch：记录证据和候选修订，进入受控恢复
+    ├─ uncertain：重新截图/观察，不把不确定当作成功
+    └─ completed / blocked：核验证据并形成最终状态
+          ↓
+同一工具调用执行完后直接截图（无固定暂停） → 事件日志与状态快照 → 报告文档准确性和实验结果
+```
 
-| 形态 | 适用条件 | Foundry 授权位置 |
-|---|---|---|
-| 本地直接模式 | 普通 Windows，已运行 `az login`，账号有 Foundry 权限 | Python 运行器通过 Azure CLI 用户身份访问 Foundry |
-| Azure 直接模式 | Windows 桌面运行在支持 Managed Identity 的 Azure 计算资源上 | Python 运行器直接用该 Managed Identity 访问 Foundry |
-| Azure 网关模式（可选） | 希望将 Foundry 授权限制在 Azure 侧 | 本地仅运行 CLI/浏览器桥接；Azure 托管网关固定使用 Managed Identity |
+AI 提出视觉判断和下一步；Python 才能执行动作、睡眠和写入状态。Foundry 不直接控制桌面，运行器不把模型输出的完成声明当作实验通过。
 
-普通本地 Windows 上的 `az login` 是用户身份，不是 Managed Identity。`lab doctor` 检查所选身份是否实际可用；没有 Azure CLI 登录时提示 `az login`。
+无需中间画面判断的按键可在一个调用内执行，不逐字符截图。ASCII 文本使用普通按键事件以适配远程客户端；非 ASCII 保留 Unicode 输入，目标 VM 的输入法与键盘布局仍需通过画面确认。文档提供的隐藏凭据可通过其 Type Text 控件输入，不读取隐藏值；多行代码仍优先 Copy/粘贴并在提交前核验。
 
-### 网关模式数据流
+## 3. 决策协议
 
-1. Windows CLI 启动实验，连接当前桌面浏览器，读取配置和本地 Skills。
-2. 本地桥接向 Azure 网关发起出站认证连接，建立绑定到当前运行和浏览器的会话；网关不反向控制任意桌面。
-3. 网关使用自身 Managed Identity 调用 Foundry；运行器传递当前步骤及符合协议的单张截图。
-4. 网关转发工具动作建议；本地安全层验证并执行已批准动作，随后抓取新截图。
-5. 网关使用同一调用上下文和对应 `call_id` 将截图返回 Foundry；本地检查点决定是否继续、暂停或结束。
+AI 每次观察后输出单行 `LAB_DECISION` JSON。状态包括 `acting`、`loading`、`uncertain`、`document_mismatch`、`recovering`、`step_passed`、`completed` 和 `blocked`。
 
-桥接连接要求 TLS、证书校验、会话绑定、过期与撤销，并限制到授权的本地运行。普通 Windows 不具备 Managed Identity 时，桥接可使用由受控运维流程签发的一次性、短期、运行范围受限的配对凭据；它只用于绑定桌面与网关，不用于 Azure Foundry 授权。不要把它做成长期共享密钥，也不能用它调用 Foundry 或把 Foundry 令牌下发给 Windows。Azure 网关及其他 Azure 组件之间的资源访问使用 Managed Identity 和最小权限；直接使用本地用户身份时，按该用户已有的 Foundry 权限访问。
+```text
+LAB_DECISION: {"state":"loading","step_id":"exercise-1.step-2","evidence":"页面显示加载指示","wait_seconds":8}
+```
 
-### RBAC 边界
+发现文档偏差时必须提供完整问题记录：
 
-- **调用 Foundry 的运行身份**：若网关或直接模式的 Python 运行器调用现有 Agent，仅消费端点时优先评估 `Foundry Agent Consumer`，在受支持的最小作用域分配；若还需列出或获取 Agent/版本，核对官方要求的 `agents/read` 自定义权限。若同一身份需要创建或修改 Agent，则按实际用途评估 `Foundry User` 或其他必要权限，不把管理权限授予运行时。
-- **Foundry 项目 Managed Identity**：若 Agent 本身访问其他已配置的 Azure 工具或连接，是另外一个身份边界；按连接需求单独授权，不与调用端身份混淆。
-- **部署与角色分配**：实施由具备相应权限的管理员或受控部署流程完成；本项目不把管理员权限、用户登录或密钥作为运行时备用方案。
-- **可选 Blob Storage**：如果启用云端截图/报告，访问使用 Managed Identity 和最小必要存储角色；MVP 不要求创建存储或数据库。
-- 身份缺失、RBAC 不足、端点不可达或部署名不匹配，都必须明确报告并停止；不隐式更换身份重试。
+```text
+LAB_DECISION: {"state":"document_mismatch","step_id":"exercise-1.step-2","evidence":"画面显示超时",
+"document_issue":{"category":"missing_step","expected":"显示成功提示","observed":"页面显示超时",
+"suggested_correction":"等待页面完成后增加一次 Retry 操作"}}
+```
 
-## 3. 浏览器与远程 VM
+`loading` 必须包含正数 `wait_seconds`；`document_mismatch` 必须包含类别、文档预期、实际画面和修订建议。步骤通过需给出步骤 ID 和可见证据。全部完成时同时输出 `LAB_RESULT: PASSED` 和可见证据。
 
-- 默认使用外层 Windows 桌面截图，优先只捕获目标浏览器窗口；不读取远程 VM 内 DOM。
-- 默认不引入浏览器 DOM 自动化，也不使用 Playwright。右侧文档先用视觉识别；只有明确可用且授权时才考虑外层页面文本提取作为辅助。
-- 优先捕获包含左侧 VM 和右侧文档的同一张浏览器截图。文档步骤和检查点可另作为文本传入。
-- 截图元数据包含原始宽高、DPI、浏览器缩放、窗口位置、捕获时间和截图哈希。动作坐标以截图左上角为原点；驱动负责映射到实际屏幕。
-- 窗口移动、缩放、失焦、最小化或 VM 断连时，先重新识别和截图；若无法证明坐标仍然有效，不执行动作。
-- 远程 VM 的输入由外层浏览器转发；系统不尝试直接控制远程 VM 内部操作系统、读取它的 DOM 或安装远程代理。
+运行器记录结构化决策。兼容性路径中缺少决策标记的响应会记录 `decision_missing`，最终文档审计标为 `inconclusive`，不会伪装成完整审计。偏差证据和建议必须来自模型对当时截图的解释；运行器不会从自然语言中臆造文档修订。
 
-## 4. Computer Use 协议与编排
+重复或无效的 `LAB_DECISION` 记录为 `decision_protocol_error`，包含错误原因、标记数、未执行工具调用数和截图证据引用，不保存可能含凭据的完整原始响应。运行器不选择其中任意一个决策，不执行歧义响应的动作；以最新截图、本地已验证步骤和已记录文档发现开启新的短会话重新判断。连续纠正最多 `max_empty_refreshes` 次，有效决策后清零；时间和动作预算不重置，超限仍停止。协议错误不伪装成实验文档错误。
 
-1. 读取右侧文档，提取当前步骤、前置条件、预期结果和检查点。
-2. 捕获当前浏览器状态；初始请求发送步骤文本及一张 `input_image`。官方 GA 协议不支持同一请求发送多张 `input_image`；右侧文档可作为文本，或与 VM 合并在同一张截图中。
-3. Foundry 返回 `computer_call`；读取 `call_id`、有序 `actions` 和待审批的 `pending_safety_checks`。
-4. 安全层检查动作类型、坐标、目标区域、运行限制和审批；禁止自动确认安全检查。
-5. 依次执行已批准的动作；如果后续动作依赖先前动作结果，或动作之间画面发生意外变化，应暂停重新评估，不盲目执行整批。
-6. 抓取新截图，以对应 `call_id` 通过 `computer_call_output` 回传；仅回传明确批准的安全检查。遇到异常时标记阻塞或失败，不伪造成功截图。
-7. 检查点独立对照文档验证实际可见证据；验证通过才推进。每个实验限制步骤、动作、耗时和重试次数。
+首次核验 `step_passed` 时，当前步骤关联截图超过 8 张，或自上次成功摘要后捕获的截图达到 25 张，就在处理该响应的工具调用后请求摘要并切换会话。初始截图及切换时的新截图计入间隔；同一截图在同一步骤内只计一次，也可关联其他步骤。协议纠正不会重置摘要间隔；单会话约 40 张图片的中途摘要兜底仍然有效。摘要切换保留 Python 中的步骤、偏差、恢复记录和预算，并把工具调用结果交还原会话后再生成摘要。
 
-动作设计至少覆盖点击、双击、拖拽、按键、移动、截图、滚动、输入和等待。驱动必须拒绝越界、无效焦点、未批准敏感动作、未知动作类型及无法确认是否已执行的重试。
+## 4. 调度、恢复和退出条件
 
-## 5. 状态与报告
+默认值可通过 `lab run` 参数覆盖：
 
-状态机：`created → document_loaded → ready → running → checkpoint_verified → completed`。任何可恢复阻塞进入 `blocked`；人工取消进入 `cancelled`；不可恢复或检查点不符进入 `failed`。`resume` 只能从明确检查点继续；不自动重做已产生副作用的动作。
+| 上限 | 默认值 |
+|---|---:|
+| 实验总时限 | 不设置 |
+| 单步骤时限 | 900 秒 |
+| 单次 Foundry 请求 | 120 秒 |
+| 单次等待上限 | 120 秒（不是固定等待） |
+| 单实验动作数 | 500 |
+| 单步骤动作数 | 100 |
+| 单步骤恢复次数 | 3 |
+| 无动作/无结论连续刷新 | 3 |
 
-运行清单至少保存：运行 ID、实验名、步骤 ID、文档位置、当前状态、模型部署标识、调用 ID、动作及审批状态、截图哈希和尺寸、检查点判定、错误、耗时、报告路径。只保存脱敏后的运行信息；敏感原图默认不外发，保留策略需配置。实验 URL 中的查询参数默认不写入日志或报告。
+AI 可决定下一次等待多久；Python 取 AI 建议、单次上限和步骤剩余时间的最小值。等待后重新截图，再交给 AI 判断。Foundry 请求本身也使用有界超时，禁用 SDK 自动重试。
 
-## 6. 实施边界与验证
+操作动作（点击、输入、按键、滚动等）计入动作预算；等待、截图和协议纠正截图不消耗操作预算，但仍受步骤时限约束。`loading` 以决策的 `wait_seconds` 为准，每轮最多等待一次，不执行点击/输入，不被工具缺省的 1 秒等待覆盖。只有当前步骤被明确核验通过后，新的步骤才开始独立计时和计数；仅改变或省略步骤 ID 不能重置活动步骤预算。任何硬上限耗尽都会终止并说明 `stop_reason`，会话切换不重置预算。
 
-- 当前已确认 Windows 稳定截图、外层输入可达 VM、Foundry 支持 Computer Use；实施阶段验证配置与身份集成，而不是重新证明这些前提。
-- Python CLI 不是自动部署的 Azure 服务；只有选择网关模式时，才需部署 Azure 侧组件。此文档不创建基础设施。
-- 不使用 Playwright 或远程 VM DOM；也不以浏览器 DOM 可读性作为验收前提。
-- 测试必须包含本地 Azure CLI、Azure 主机 Managed Identity 和可选网关的身份失败路径；不能隐式使用 API Key 或伪造通过结果。
+首次核验不同的文档步骤即是有效进展，无工具调用也会清零无进展计数并继续；重复已完成步骤不清零、不重复记录核验事件。等待由 AI 按 UI 响应与后台长任务区别判断；单次可达 120 秒，仍取步骤剩余时间的最小值，Python 不按关键词强制选择时长。
 
-## 7. 官方参考
+步骤通过后关闭活动步骤预算；读取下一步的过渡阶段单独计时，使用单步骤时限，动作只计入总动作预算，不重新绑定已完成步骤。模型给出新的步骤决策后才开始下一段步骤预算，历史计数保留。步骤预算用于限制持续无确认进展的执行段，不是限制整个实验只能执行 100 个动作。
 
-- [Microsoft Foundry Computer Use](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/tools/computer-use)
-- [Microsoft Foundry 身份验证与授权](https://learn.microsoft.com/en-us/azure/foundry/concepts/authentication-authorization-foundry)
-- [Microsoft Foundry RBAC 与角色名称](https://learn.microsoft.com/en-us/azure/foundry/concepts/rbac-foundry)
-- [Azure Managed Identity 概览](https://learn.microsoft.com/en-us/entra/identity/managed-identities-azure-resources/overview)
+文档偏差恢复仅用于验证或补全实验步骤：AI 先记录原预期与画面差异，再提出修订并尝试最小相关恢复。恢复后的成功标注为“文档偏差后恢复”，不能据此判定原文档准确。原始文档保持不变，报告仅包含候选修订。
+
+正常运行中模型返回 `blocked` 会进入有界步骤恢复，而不是立即终止。Python 要求新截图和具体修复动作，AI 可通过 VM 界面补全实验文件/配置、适配实际路径和版本，再核验并继续；不会仅因原步骤不能照抄就结束。只读模式、平台审批、请求未完成及硬性预算仍可直接停止。恢复次数耗尽后保留已尝试方案、文档发现和未解决原因。
+
+## 5. 本地持久化与报告
+
+每次运行使用独立的 `runs/<run-id>/`：
+
+| 文件 | 内容 |
+|---|---|
+| `events.jsonl` | 追加式、带序号和时间戳的事件历史，包括模型请求耗时/用量、决策、动作开始/执行、截图、等待、恢复和文档发现 |
+| `state.json` | 原子替换的当前状态快照：运行/步骤状态、当前步骤、最近动作和观察、重试数、下次检查时间、已完成步骤和偏差数 |
+| `report.json` | 最终状态、稳定 `stop_reason`、事件记录摘要、耗时、动作数、Token 用量和文档审计结论 |
+| `run.log` / `report.html` | 中文简明日志和可视报告，包含关键事件、Token 用量及可用截图链接 |
+| `screenshots/screen-*.png` | 仅在启用 `--save-screenshots` 时写入的原始截图；事件和报告使用相对路径引用 |
+
+事件日志是过程历史，状态文件是最新快照，两者不互相替代。中断后可用于判断最后已记录状态；项目不自动从任意 `action_started` 处续跑，避免把结果未知的动作当作未执行。
+报告的 `steps` 保留操作、判断、等待、恢复和终止记录；完整事件通过 `events_file` 引用。`document_steps` 汇总步骤标题、文档位置、状态和截图证据；状态快照同时保留完整偏差列表 `document_issues`。`timing` 分离模型请求、动作执行和等待耗时；步骤核验记录从首次观察该步骤到核验的耗时，不将 VM 内代理运行时间误称为模型请求时间。终端显示步骤、动作、等待和偏差建议。已有运行记录不自动迁移，不提供未经核验的自动续跑。
+
+宿主浏览器始终留在给定实验标签页；网站访问和新标签仅通过 VM 内可见控件执行。Python 拒绝宿主可能截获的导航快捷键，并中止该调用余下动作。截图不能完全证明网页语义；实验双栏消失时 AI 必须停止输入/提交并记录环境偏差。
+
+`report.json` 中 `status` 描述实验运行结果（`passed`、`failed`、`blocked`、`cancelled`）；`stop_reason` 进一步区分完成、超时、预算耗尽、协议错误、请求错误、无法继续和实验失败。`document_audit.status` 为 `clear`、`issues_found` 或 `inconclusive`，`findings` 每条包含文档步骤、类别、预期、观察、证据哈希/可选截图路径和候选修订。
+
+不保存原始截图是默认隐私保护；若需要人工复核图像证据，应明确使用 `--save-screenshots`。截图可能显示登录信息或其他敏感内容，报告和事件中的模型文字也应避免凭据。
+
+## 6. 身份与 Foundry
+
+Foundry 使用 Responses API 的 Computer Use 工具。本地 Windows 可使用 Azure CLI 用户身份；Azure 主机上的直接调用可使用 Managed Identity。项目不要求 API Key、客户端密钥或服务主体密钥。已有 Agent 仅通过显式指定现有项目端点引用，不自动创建或修改 Agent。
+
+## 7. 验证范围
+
+- 单元测试：决策 JSON、时限、动作/恢复预算、状态文件原子更新、报告审计状态。
+- 协议测试：单张截图、调用 ID、会话图片轮换、超时和安全检查。
+- 模拟循环：连续等待、连续动作、缺少决策、文档偏差、恢复成功/失败、取消。
+- Windows 集成：窗口焦点、截图坐标、等待后截图和实际截图保留策略。
+- 沙盒试点：正确文档、缺步骤、错误预期、歧义步骤及环境故障；逐条审查恢复路径和修订建议。

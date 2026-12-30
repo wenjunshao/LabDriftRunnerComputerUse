@@ -6,6 +6,11 @@ import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.request import ProxyHandler, build_opener
+from urllib.parse import urlsplit
+
+
+class EdgeCommandTimeout(RuntimeError):
+    pass
 
 
 class EdgeSession:
@@ -13,6 +18,7 @@ class EdgeSession:
         self.process = self.socket = self.temp = None
         self.tab_id = None
         self.sequence = 0
+        self.diagnostic = None
         self.opener = build_opener(ProxyHandler({}))
 
     def open(self):
@@ -60,6 +66,8 @@ class EdgeSession:
 
     def command(self, method, **params):
         self.sequence += 1
+        started = time.monotonic()
+        messages = socket_timeouts = unmatched_replies = 0
         try:
             self.socket.send(json.dumps(dict(id=self.sequence, method=method, params=params)))
             deadline = time.monotonic() + 15
@@ -67,15 +75,51 @@ class EdgeSession:
                 try:
                     message = json.loads(self.socket.recv())
                 except self.websocket.WebSocketTimeoutException:
+                    socket_timeouts += 1
                     continue
+                messages += 1
                 if message.get("id") == self.sequence:
                     result = message.get("result", {})
                     if "error" in message or result.get("errorText") or result.get("exceptionDetails"):
+                        self.command_diagnostic(method, "error", started, messages, socket_timeouts, unmatched_replies)
                         raise RuntimeError(f"Edge 命令失败：{method}")
                     return result
+                if "id" in message:
+                    unmatched_replies += 1
         except self.websocket.WebSocketException:
+            self.command_diagnostic(method, "disconnected", started, messages, socket_timeouts, unmatched_replies)
             raise RuntimeError("专用 Edge 标签页连接中断") from None
-        raise RuntimeError(f"Edge 命令超时：{method}")
+        self.command_diagnostic(method, "timeout", started, messages, socket_timeouts, unmatched_replies)
+        raise EdgeCommandTimeout(f"Edge 命令超时：{method}")
+
+    def command_diagnostic(self, method, outcome, started, messages, socket_timeouts, unmatched_replies):
+        if self.diagnostic is None:
+            return
+        entry = {
+            "event": "edge_command_diagnostic", "method": method, "outcome": outcome,
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "messages_received": messages, "socket_timeouts": socket_timeouts,
+            "unmatched_replies": unmatched_replies,
+            "process_running": self.process.poll() is None if self.process else None,
+        }
+        try:
+            pages = self.tabs()
+            tabs = []
+            for tab in pages:
+                parsed = urlsplit(tab.get("url", ""))
+                if parsed.scheme in {"http", "https"}:
+                    path = parsed.path.casefold()
+                    route = next((name for name in ("labprofile", "labclient", "setup")
+                                  if path.startswith(f"/{name}/")), "other")
+                    address = {"kind": "web", "host": parsed.hostname, "route": route}
+                else:
+                    address = {"kind": "blank" if tab.get("url") == "about:blank" else
+                               "browser_error" if parsed.scheme in {"chrome-error", "edge-error"} else "other"}
+                tabs.append({"attached": tab.get("id") == self.tab_id, **address})
+            entry["tabs"] = tabs
+        except (OSError, ValueError) as exc:
+            entry["tab_probe_error"] = type(exc).__name__
+        self.diagnostic(entry)
 
     def evaluate(self, expression):
         return self.command("Runtime.evaluate", expression=expression, returnByValue=True)["result"].get("value")
