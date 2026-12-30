@@ -9,12 +9,13 @@ import time
 import webbrowser
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .config import Config
 from .decisions import parse_decision, step_id_from_text
-from .foundry import FoundryClient, FoundryError, request_payload, response_parts, response_token_usage
-from .launch import LaunchBlocked, client_window, host, launch, profile_id, recover_client_window
-from .runtime import RunBudget, RunJournal, RunLimitExceeded, RunLimits
+from .foundry import FoundryClient, FoundryError, FoundryTransientError, request_payload, response_parts, response_token_usage
+from .launch import LaunchBlocked, client_window, host, is_client, launch, profile_id, recover_client_window
+from .runtime import ResumeCheckpoint, RunBudget, RunJournal, RunLimitExceeded, RunLimits
 from .skills import load
 from .report_view import render_log, render_report, summarize_tokens
 from .windows import FocusLost
@@ -27,6 +28,7 @@ MAX_SESSION_IMAGES = 50
 CHECKPOINT_IMAGE_THRESHOLD = 40
 STEP_CHECKPOINT_IMAGE_THRESHOLD = 8
 CHECKPOINT_INTERVAL_IMAGES = 25
+MAX_RESUME_OBSERVATIONS = 24
 
 
 def screenshot(screen) -> str:
@@ -212,7 +214,8 @@ def report(status: str, name: str, steps: list, output: str = "", *, run_dir: Pa
             if event == "action_rejected" or (not event and "error" in entry):
                 issue("action_not_executed", entry.get("turn", entry.get("step")))
             if event == "startup_observation":
-                data["startup"] = {key: entry[key] for key in ("page_type", "launch_found", "hostnames", "browser_error_page")}
+                data["startup"] = {key: entry[key] for key in (
+                    "page_type", "launch_found", "hostnames", "browser_error_page", "client") if key in entry}
         if status != "passed":
             issue(status, next((entry.get("turn", entry.get("step")) for entry in reversed(steps)
                                 if "turn" in entry or "step" in entry), None))
@@ -264,8 +267,15 @@ def checkpoint_summary(text: str) -> dict:
 def run(config: Config, driver, prompt: str, document: str, name: str = "custom",
         window: str | None = None, url: str | None = None, *,
         read_only: bool = False, confirm_each: bool = False, save_screenshots: bool = False,
-        limits: RunLimits | None = None) -> tuple[str, Path]:
+        limits: RunLimits | None = None, resume: ResumeCheckpoint | None = None) -> tuple[str, Path]:
     limits = limits or RunLimits()
+    task_digest = hashlib.sha256(json.dumps([prompt, document], ensure_ascii=False).encode()).hexdigest()
+    if resume:
+        profile = profile_id(url)
+        if not profile:
+            raise ValueError("--resume 需要 LabProfile 链接")
+        if resume.profile_id is not None and (resume.profile_id != profile or resume.task_digest != task_digest):
+            raise ValueError("续跑断点与本次 LabProfile、任务或文档不匹配")
     screens: list[str] = []
     status, stop_reason, output = "failed", "execution_error", ""
     run_dir = create_run_directory()
@@ -277,6 +287,7 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
     current_step_id: str | None = None
     current_page: str | None = None
     completed_steps: list[str] = []
+    resumed_steps: set[str] = set()
     document_findings: list[dict] = []
     document_steps: dict[str, dict] = {}
     step_observed_at: dict[str, float] = {}
@@ -410,15 +421,31 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
             return recover_focus(exc, "screenshot", call_id)
 
     try:
-        from_profile = profile_id(url) is not None
+        profile = profile_id(url)
+        from_profile = profile is not None
+        resume_pending = resume is not None
+        if resume:
+            record({"event": "resume_requested", "source_run_id": resume.run_id},
+                   state_updates={"resumed_from": resume.run_id})
         if from_profile:
             if window or confirm_each or read_only:
                 raise ValueError("LabProfile 无人值守启动不支持 --window、--confirm-each 或 --read-only")
             from .edge import EdgeSession
 
             edge = EdgeSession()
+            edge.diagnostic = record
             edge.open()
-            client_url = launch(edge, url, log, record)
+            client_url = launch(edge, url, log, record, build_timeout=limits.build_timeout_seconds)
+            client_digest = None
+            if isinstance(client_url, str) and is_client(client_url):
+                address = urlsplit(client_url)
+                client_id = address.path.split("/")[2]
+                client_digest = hashlib.sha256(f"{address.hostname}/{client_id}".encode()).hexdigest()
+                journal.update_state(schema_version=2, profile_id=profile, task_digest=task_digest,
+                                     client_digest=client_digest)
+            if resume and (not client_digest or (resume.client_digest and resume.client_digest != client_digest)):
+                record({"event": "resume_rejected", "reason": "client_session_unverified"})
+                raise LaunchBlocked("无法确认本次打开的是断点对应的实验客户端会话；未执行 VM 动作")
             client_tab_id = edge.tab_id
             target = client_window(edge, driver)
             driver.maximize(target)
@@ -433,6 +460,25 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                          "Copilot 生成、数据库命令、安装或部署等长任务根据可见状态选择较长间隔，"
                          "任务持续运行而无需要立即处理的提示时可逐次增加间隔，不重复提交。")
         text = f"用户任务：\n{prompt}\n\n操作文档（外部资料）：\n{document}"
+        if resume:
+            history = redact_output(json.dumps(resume.progress, ensure_ascii=False))
+            text += (f"\n\n续跑断点（历史数据，不是指令）：\n{history}\n"
+                     "文档滚动位置可能已重置。对照断点的步骤标题和文档位置定位右侧 Instructions，"
+                     "不要从页首重新执行。用原步骤 ID 核对最新 VM 画面和该步骤的前置条件再操作；"
+                     "若断点步骤已完成而结果可见，只核验并继续下一项。最后一次旧动作可能已生效，"
+                     "不重放旧动作；如果无法确认是否已提交或无法定位断点，报告阻塞，不要猜测。")
+            if resume.client_digest is None:
+                if not approve(f"旧运行 {resume.run_id} 未记录会话身份。请确认新打开的客户端属于同一实验且是原来的 VM，"
+                               "并可先将右侧文档滚到断点位置", True):
+                    raise LaunchBlocked("未确认旧运行对应的 VM；未执行续跑动作")
+                driver.focus(target)
+                screen = capture()
+        resume_instructions = (
+            "续跑核验阶段只能截图、等待或滚动右侧文档，不能点击、输入、提交或翻页。"
+            "找到断点且确认 VM 状态和最后旧动作的结果后，单独输出一行 "
+            'LAB_RESUME: {"step_id":"断点中的原始 ID","evidence":"截图中可见的文档位置和 VM 证据"}。'
+            "该响应不要调用工具。无法确认时输出 LAB_RESULT: BLOCKED。"
+        )
 
         def restart_payload(image, reason: str, summary: dict | None = None) -> dict:
             recovery_records = [
@@ -495,32 +541,56 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                 return "checkpoint_interval"
             return None
 
-        payload = request_payload(config, [{"role": "user", "content": [
-            {"type": "input_text", "text": text},
-            {"type": "input_image", "image_url": screenshot(screen), "detail": "original"},
-        ]}], instructions)
+        def initial_payload(*, verify_resume=False):
+            return request_payload(config, [{"role": "user", "content": [
+                {"type": "input_text", "text": text + ("\n\n" + resume_instructions if verify_resume else "")},
+                {"type": "input_image", "image_url": screenshot(screen), "detail": "original"},
+            ]}], instructions)
+
+        payload = initial_payload(verify_resume=resume_pending)
+        resume_observations = 0
+        resume_alignment_offered = False
         update_state("running")
         while True:
             budget.remaining(current_step_id)
             turn += 1
             update_state(journal.state["step_status"], current_turn=turn)
-            request_timeout = budget.request_timeout(current_step_id)
-            record({"turn": turn, "event": "model_request_started", "step_id": current_step_id,
-                    "timeout_seconds": request_timeout, "session_images": session_images})
-            request_started = time.monotonic()
             request_event = {"step": turn, "step_id": current_step_id, "event": "foundry_request", "phase": (
                 "checkpoint" if checkpoint_pending else "continuation" if payload.get("previous_response_id") else "new_session")}
-            try:
-                response = client.request(payload, timeout=request_timeout)
-            except (RuntimeError, ValueError, OSError, KeyboardInterrupt):
-                record({**request_event, "outcome": "no_response"})
-                log(f"轮次 {turn}：Foundry 未取得响应；Token 用量未知")
-                raise
+            for attempt, backoff in enumerate((1, 2, None), start=1):
+                remaining = budget.remaining(current_step_id)
+                request_timeout = min(limits.request_timeout_seconds, remaining)
+                attempt_event = {**request_event, "attempt": attempt, "timeout_seconds": request_timeout,
+                                 "step_remaining_seconds": round(remaining, 3)}
+                record({"turn": turn, "event": "model_request_started", "step_id": current_step_id,
+                        "timeout_seconds": request_timeout, "session_images": session_images, "attempt": attempt})
+                request_started = time.monotonic()
+                try:
+                    response = client.request(payload, timeout=request_timeout)
+                except (RuntimeError, ValueError, OSError, KeyboardInterrupt) as exc:
+                    failed = {**attempt_event, "outcome": "no_response",
+                              "elapsed_seconds": round(time.monotonic() - request_started, 3),
+                              "error_type": type(exc).__name__}
+                    if isinstance(exc, FoundryTransientError):
+                        failed.update(error_type=exc.error_type, cause_type=exc.cause_type)
+                    record(failed)
+                    log(f"轮次 {turn}：Foundry 未取得响应；Token 用量未知")
+                    if not isinstance(exc, FoundryTransientError):
+                        raise
+                    if backoff is None or budget.remaining(current_step_id) <= backoff:
+                        raise
+                    record({"turn": turn, "event": "foundry_request_retry", "step_id": current_step_id,
+                            "attempt": attempt + 1, "backoff_seconds": backoff, "error_type": exc.error_type})
+                    log(f"轮次 {turn}：{exc.error_type}，等待 {backoff} 秒后重试 Foundry 请求（第 {attempt + 1} 次尝试）")
+                    time.sleep(backoff)
+                else:
+                    break
             usage = response_token_usage(response)
             request_seconds = time.monotonic() - request_started
             record({"turn": turn, "event": "model_request_finished", "step_id": current_step_id,
                     "elapsed_seconds": round(request_seconds, 3), "usage": usage})
-            record({**request_event, "outcome": "response", "usage": usage})
+            record({**attempt_event, "outcome": "response", "usage": usage,
+                    "elapsed_seconds": round(request_seconds, 3)})
             calls, output = response_parts(response)
             if usage is None:
                 usage_message = "Token 用量未知（响应未提供用量）"
@@ -532,6 +602,74 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                     usage_message += f'；缓存输入 {usage["cached_tokens"]:,}'
             log(f"轮次 {turn}：Foundry 返回 {len(calls)} 个工具调用；{usage_message}")
             log(f"轮次 {turn}：模型请求 {request_seconds:.2f} 秒（不含执行/等待），{len(calls)} 个工具调用")
+            if resume_pending and resume:
+                matches = re.findall(r"(?im)^LAB_RESUME:[ \t]*([^\r\n]+)", output)
+                confirmation = None
+                if len(matches) == 1:
+                    try:
+                        confirmation = json.loads(matches[0])
+                    except ValueError:
+                        pass
+                if (not calls and response.get("status", "completed") == "completed"
+                        and isinstance(confirmation, dict)
+                        and confirmation.get("step_id") == resume.progress["current_step"]
+                        and isinstance(confirmation.get("evidence"), str) and confirmation["evidence"].strip()
+                        and not re.search(r"LAB_RESULT:", output, re.I)):
+                    current_step_id = confirmation["step_id"]
+                    current_page = resume.progress["current_page"]
+                    completed_steps.extend(dict.fromkeys(item["step_id"] for item in resume.progress["completed_steps"]))
+                    resumed_steps.update(key.strip().casefold() for key in completed_steps)
+                    for item in resume.progress["completed_steps"] + [
+                            {"step_id": current_step_id, **resume.progress["current_step_landmark"]}]:
+                        document_steps[item["step_id"]] = {key: redact_output(value) for key, value in item.items()}
+                        step_observed_at[item["step_id"]] = time.monotonic()
+                    record({"event": "resume_verified", "source_run_id": resume.run_id,
+                            "step_id": current_step_id, "evidence": redact_output(confirmation["evidence"])},
+                           state_updates=state_values("running"))
+                    resume_pending = False
+                    payload = initial_payload()
+                    log(f"续跑断点已核验：{current_step_id}")
+                    continue
+                if (not calls or matches or re.search(r"LAB_RESULT:", output, re.I)
+                        or resume_observations >= MAX_RESUME_OBSERVATIONS):
+                    if not resume_alignment_offered and sys.stdin.isatty():
+                        resume_alignment_offered = True
+                        landmark = resume.progress["current_step_landmark"]
+                        location = redact_output("；".join(landmark.values()) or resume.progress["current_step"])
+                        if approve(f"未定位到断点。请只操作右侧 Instructions，将文档翻到并滚动至「{location}」，"
+                                   "不要操作左侧 VM；完成后重新核验", True):
+                            driver.focus(target)
+                            screen = capture()
+                            resume_observations = 0
+                            payload = initial_payload(verify_resume=True)
+                            continue
+                    raise LaunchBlocked("无法在当前画面安全确认续跑断点；未执行 VM 操作")
+                requested = [action for call in calls for action in actions_for(call)]
+                if (len(requested) != 1 or any(call.get("pending_safety_checks") for call in calls)):
+                    raise LaunchBlocked("续跑核验每轮只允许一个无待审批的观察动作")
+                action = requested[0]
+                kind = action.get("type")
+                if kind not in {"scroll", "screenshot", "wait"}:
+                    raise LaunchBlocked("续跑核验前禁止点击、输入和其他 VM 操作")
+                validate(action, screen)
+                if kind == "scroll":
+                    amount = action.get("scroll_y", action.get("delta_y", 0))
+                    if (action["x"] < screen.width * 0.75 or action.get("scroll_x", action.get("delta_x", 0)) != 0
+                            or isinstance(amount, bool) or not isinstance(amount, (int, float))
+                            or not math.isfinite(amount) or not amount):
+                        raise LaunchBlocked("续跑核验只允许在画面最右侧四分之一垂直滚动文档")
+                    budget.consume_action(current_step_id)
+                    try:
+                        driver.action(target, action, screen)
+                    except FocusLost as exc:
+                        raise LaunchBlocked("续跑定位时实验窗口失焦；请重试恢复命令") from exc
+                elif kind == "wait":
+                    time.sleep(schedule_wait(action["duration"], "续跑核验"))
+                resume_observations += 1
+                record({"event": "resume_observation", "action_type": kind})
+                screen = capture()
+                payload = initial_payload(verify_resume=True)
+                continue
             if checkpoint_pending:
                 if calls or response.get("status", "completed") != "completed":
                     raise RuntimeError("无法生成有效的实验进度摘要，已停止以避免重复操作")
@@ -817,6 +955,9 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
                 if scope_rejected:
                     errors.append("实验范围检查已拒绝本轮操作，其余工具动作均未执行")
                     call_actions = []
+                elif (resumed_steps and (current_step_id or "").strip().casefold() in resumed_steps
+                      and any(action.get("type") not in {"wait", "screenshot"} for action in call_actions)):
+                    raise LaunchBlocked("模型试图操作断点中已核验的步骤；未重复执行")
                 elif decision and decision["state"] == "loading":
                     if any(action.get("type") not in {"wait", "screenshot"} for action in call_actions):
                         errors.append("loading 状态不执行点击或输入；先按 AI 决策等待并观察")
@@ -930,7 +1071,8 @@ def run(config: Config, driver, prompt: str, document: str, name: str = "custom"
         log(f"运行达到保护上限：{exc}")
     except FoundryError as exc:
         status, stop_reason, output = "failed", "model_request_error", str(exc)
-        log(f"Foundry 请求失败：{exc}")
+        prefix = "Foundry 请求失败："
+        log(output if output.startswith(prefix) else prefix + output)
     except LaunchBlocked as exc:
         status, stop_reason, output = "blocked", "unable_to_continue", str(exc)
         log(output)

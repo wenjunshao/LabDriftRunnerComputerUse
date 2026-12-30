@@ -1,14 +1,17 @@
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .config import Config, DEFAULT_PROMPT, add_experiment, experiments, redact_url
 from .documents import read
 from .foundry import FoundryClient
+from .launch import profile_id
 from .report_view import render_log
 from .runner import RunLimits, run
-from .runtime import MAX_WAIT_SECONDS
+from .runtime import DEFAULT_BUILD_TIMEOUT_SECONDS, MAX_WAIT_SECONDS, ResumeCheckpoint
 from .windows import WindowsDriver
 
 
@@ -46,7 +49,10 @@ def parser() -> argparse.ArgumentParser:
     live.add_argument("--read-only", action="store_true", help="只允许截图和等待")
     live.add_argument("--confirm-each", action="store_true", help="每个动作均需终端确认")
     live.add_argument("--save-screenshots", action="store_true", help="明确允许保存原始截图")
+    live.add_argument("--resume", metavar="RUN_ID", help="用上一次 LabProfile 运行的记录核验断点并继续")
     live.add_argument("--redact-top", type=int, default=110, help="遮住浏览器顶部像素以隐藏地址栏；0 为不遮挡")
+    live.add_argument("--build-timeout-seconds", type=float, default=DEFAULT_BUILD_TIMEOUT_SECONDS,
+                      help="LabProfile 构建页进入客户端的时限（默认 1800 秒）")
     live.add_argument("--step-timeout-seconds", type=float, default=900, help="单步骤时限")
     live.add_argument("--request-timeout-seconds", type=float, default=120, help="单次 Foundry 请求时限")
     live.add_argument("--max-wait-seconds", type=float, default=MAX_WAIT_SECONDS, help="AI 单次等待上限，最大 120 秒；不是固定等待")
@@ -68,11 +74,57 @@ def config(args) -> Config:
     )
 
 
+def recovery_command(argv: list[str], url: str | None, run_dir: Path, fallback: str | None, *,
+                     private_text: bool = False) -> str | None:
+    try:
+        profile = profile_id(url)
+    except ValueError:
+        return None
+    if not profile:
+        return None
+    try:
+        checkpoint = ResumeCheckpoint.load(run_dir.parent, run_dir.name)
+    except ValueError:
+        if not fallback:
+            return None
+        run_id = fallback
+    else:
+        if checkpoint.client_digest is None or checkpoint.profile_id != profile:
+            return None
+        run_id = checkpoint.run_id
+    address = urlsplit(url)
+    if address.query or address.fragment or address.username is not None:
+        return f"请用原命令并将续跑参数设为 --resume {run_id}（含敏感参数的链接不回显）"
+    args = []
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "--resume":
+            index += 2
+            continue
+        if not arg.startswith("--resume="):
+            args.append(arg)
+        index += 1
+    if private_text or any(("http://" in arg or "https://" in arg) and arg not in {url, f"--url={url}"}
+                           for arg in args):
+        return f"请用原命令并将续跑参数设为 --resume {run_id}（不回显自定义提示词、文档正文或其他地址）"
+    if "--" in args:
+        index = args.index("--")
+        args[index:index] = ["--resume", run_id]
+    else:
+        args.extend(["--resume", run_id])
+    return "lab " + " ".join(
+        arg if re.fullmatch(r"[A-Za-z0-9_./:-]+", arg) and not arg.startswith(("http://", "https://"))
+        else "'" + arg.replace("'", "''") + "'" for arg in args
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     if hasattr(sys.stderr, "reconfigure"):
         sys.stderr.reconfigure(encoding="utf-8")
+    argv = list(sys.argv[1:] if argv is None else argv)
     args = parser().parse_args(argv)
     try:
         if args.command == "list":
@@ -143,6 +195,7 @@ def main(argv: list[str] | None = None) -> int:
                     safe_url = "（URL 格式无效）"
                 print(f"实验页面：{safe_url}")
             limits = RunLimits(
+                build_timeout_seconds=args.build_timeout_seconds,
                 step_timeout_seconds=args.step_timeout_seconds,
                 request_timeout_seconds=args.request_timeout_seconds,
                 max_wait_seconds=args.max_wait_seconds,
@@ -151,14 +204,19 @@ def main(argv: list[str] | None = None) -> int:
                 max_step_retries=args.max_step_retries,
                 max_empty_refreshes=args.max_empty_refreshes,
             )
+            resume = ResumeCheckpoint.load(Path("runs"), args.resume) if args.resume is not None else None
             status, path = run(config(args), driver, prompt, doc, args.name, args.window or item.get("title"),
                                url, read_only=args.read_only, confirm_each=args.confirm_each,
-                               save_screenshots=args.save_screenshots, limits=limits)
+                               save_screenshots=args.save_screenshots, limits=limits, resume=resume)
             print(f"{status}；报告：{path}；可视报告：{path.with_suffix('.html')}")
             if status != "passed":
                 data = json.loads(path.read_text(encoding="utf-8"))
                 if data.get("output"):
                     print(f"原因：{data['output']}", file=sys.stderr)
+                command = recovery_command(argv, url, path.parent, args.resume,
+                                           private_text=args.prompt is not None or args.doc_text is not None)
+                if command:
+                    print(f"恢复执行：{command}", file=sys.stderr)
             return 0 if status == "passed" else 1
     except (ValueError, RuntimeError, OSError) as exc:
         print(f"错误：{exc}", file=sys.stderr)

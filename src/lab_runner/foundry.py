@@ -11,6 +11,13 @@ class FoundryError(RuntimeError):
     pass
 
 
+class FoundryTransientError(FoundryError):
+    def __init__(self, error_type: str, cause_type: str | None = None):
+        self.error_type = error_type
+        self.cause_type = cause_type
+        super().__init__(f"Foundry 请求失败：{error_type}")
+
+
 def _credential(config: Config):
     try:
         from azure.identity import AzureCliCredential, ManagedIdentityCredential
@@ -74,7 +81,7 @@ class FoundryClient:
             from azure.ai.projects import AIProjectClient
             from azure.core.exceptions import AzureError
             from azure.identity import get_bearer_token_provider
-            from openai import OpenAI, OpenAIError
+            from openai import APIConnectionError, OpenAI, OpenAIError
         except ImportError as exc:
             raise FoundryError("缺少 Azure SDK；请运行 python -m pip install -e .") from exc
         try:
@@ -88,6 +95,9 @@ class FoundryClient:
             with OpenAI(api_key=token, base_url=base_url, default_query=query,
                         timeout=timeout, max_retries=0) as client:
                 return _plain(client.responses.create(**payload))
+        except APIConnectionError as exc:
+            cause_type = type(exc.__cause__).__name__ if exc.__cause__ else None
+            raise FoundryTransientError(type(exc).__name__, cause_type) from exc
         except (AzureError, OpenAIError, ValueError, RuntimeError) as exc:
             if isinstance(exc, FoundryError):
                 raise

@@ -11,13 +11,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from lab_runner.cli import parser
+from lab_runner.cli import main, parser
 from lab_runner.config import Config, DEFAULT_ENDPOINT, DEFAULT_PROMPT, add_experiment, experiments
 from lab_runner.decisions import parse_decision
 from lab_runner.documents import read
 from lab_runner.foundry import FoundryClient, FoundryError, _credential, endpoint_options, request_payload, response_parts
 from lab_runner.runner import RunLimits, actions_for, final_status, run, select_window, validate
-from lab_runner.runtime import RunBudget, RunJournal, RunLimitExceeded
+from lab_runner.runtime import ResumeCheckpoint, RunBudget, RunJournal, RunLimitExceeded
 from lab_runner.skills import load
 from lab_runner.windows import Screen, Window, WindowsDriver, png
 
@@ -377,6 +377,56 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(data["stop_reason"], "step_timeout")
             self.assertEqual(data["action_count"], 0)
             self.assertEqual(client.return_value.request.call_count, 2)
+
+    def test_foundry_retry_reuses_request_without_replaying_ui_action(self):
+        from lab_runner.foundry import FoundryTransientError
+
+        driver = SimpleNamespace(select=lambda _: self.window, focus=lambda _: None,
+                                 capture=lambda _: self.screen, action=lambda *args: actions.append(args[1]))
+        actions = []
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as factory, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.runner.time.sleep") as sleep:
+            request = factory.return_value.request
+            request.side_effect = [
+                {"id": "first", "output": [{"type": "computer_call", "call_id": "click", "actions": [
+                    {"type": "click", "x": 2, "y": 1}]}]},
+                FoundryTransientError("APITimeoutError", "ReadTimeout"),
+                FoundryTransientError("APIConnectionError"),
+                {"output_text": "LAB_RESULT: PASSED: done"},
+            ]
+            status, path = run(Config(), driver, "task", "document")
+            self.assertEqual(status, "passed")
+            self.assertEqual(len(actions), 1)
+            self.assertEqual([call.args[0] for call in request.call_args_list[1:]], [request.call_args.args[0]] * 3)
+            self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2])
+            entries = json.loads(path.read_text(encoding="utf-8"))["steps"]
+            attempts = [entry for entry in entries if entry["event"] == "foundry_request" and entry["step"] == 2]
+            self.assertEqual([(a["attempt"], a["outcome"]) for a in attempts],
+                             [(1, "no_response"), (2, "no_response"), (3, "response")])
+            self.assertEqual(attempts[0]["cause_type"], "ReadTimeout")
+
+    def test_foundry_retry_caps_timeout_and_skips_backoff_without_budget(self):
+        from lab_runner.foundry import FoundryTransientError
+
+        now = [0.0]
+        driver = SimpleNamespace(select=lambda _: self.window, focus=lambda _: None, capture=lambda _: self.screen)
+
+        def request(_, *, timeout):
+            now[0] += timeout if timeout > 2 else 0.5
+            raise FoundryTransientError("APITimeoutError")
+
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as factory, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.runner.RunBudget", side_effect=lambda limits: RunBudget(limits, clock=lambda: now[0])), \
+             patch("lab_runner.runner.time.sleep", side_effect=lambda delay: now.__setitem__(0, now[0] + delay)) as sleep:
+            foundry = factory.return_value.request
+            foundry.side_effect = request
+            status, _ = run(Config(), driver, "task", "document",
+                            limits=RunLimits(step_timeout_seconds=7, request_timeout_seconds=5))
+            self.assertEqual(status, "failed")
+            self.assertEqual([call.kwargs["timeout"] for call in foundry.call_args_list], [5, 1])
+            sleep.assert_called_once_with(1)
 
     def test_run_budget_caps_waits_and_enforces_step_deadline(self):
         now = [10.0]
@@ -1924,6 +1974,105 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual(order, [("max", self.window), ("focus", self.window)])
             edge.return_value.close.assert_called_once()
 
+    def test_legacy_resume_locates_document_and_reuses_verified_steps(self):
+        url = "https://labondemand.com/LabProfile/229132"
+        source_id = "20261229T150140845798Z"
+        text = lambda value: {"status": "completed", "output_text": value}
+        driver = SimpleNamespace(maximize=lambda window: None, focus=lambda window: None,
+                                 capture=lambda window: self.screen, action=lambda *args: actions.append(args[1]))
+        actions = []
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.edge.EdgeSession"), \
+             patch("lab_runner.runner.launch", return_value="https://labclient.labondemand.com/LabClient/test"), \
+             patch("lab_runner.runner.client_window", return_value=self.window), \
+             patch("lab_runner.runner.approve", return_value=True) as approve:
+            source = Path(temp) / source_id
+            source.mkdir()
+            journal = RunJournal(source)
+            journal.update_state(run_status="failed", current_step_id="part-2", completed_steps=["part-1"],
+                                 document_steps=[{"step_id": "part-2", "step_title": "定位第二部分"}],
+                                 last_action={"type": "type", "text": "DO NOT REPLAY"})
+            resume = ResumeCheckpoint.load(Path(temp), source_id)
+            if_modified = journal.state_path.read_bytes()
+            client.return_value.request.side_effect = [
+                {"output": [{"type": "computer_call", "call_id": "locate", "actions": [
+                    {"type": "scroll", "x": 3, "y": 2, "scroll_y": 100}]}]},
+                text('LAB_RESUME: {"step_id":"part-2","evidence":"右侧标题及 VM 与断点一致"}'),
+                text('LAB_DECISION: {"state":"completed","step_id":"part-2","evidence":"结果可见"}\n'
+                     'LAB_RESULT: PASSED: 结果可见'),
+            ]
+            status, report_path = run(Config(), driver, "继续", "文档", url=url, resume=resume)
+            self.assertEqual(status, "passed")
+            approve.assert_called_once()
+            self.assertEqual([action["type"] for action in actions], ["scroll"])
+            prompt = client.return_value.request.call_args_list[0].args[0]["input"][0]["content"][0]["text"]
+            self.assertIn("定位第二部分", prompt)
+            self.assertNotIn("DO NOT REPLAY", prompt)
+            state = json.loads((report_path.parent / "state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["resumed_from"], source_id)
+            self.assertEqual(state["completed_steps"], ["part-1", "part-2"])
+            self.assertEqual(journal.state_path.read_bytes(), if_modified)
+            current = replace(resume, profile_id="229132", task_digest=state["task_digest"],
+                              client_digest=state["client_digest"])
+            approve.reset_mock()
+            client.return_value.request.side_effect = [
+                text('LAB_RESUME: {"step_id":"part-2","evidence":"已定位断点"}'),
+                {"id": "response", "output": [
+                    {"type": "message", "content": [{"type": "output_text", "text":
+                        'LAB_DECISION: {"state":"acting","step_id":"part-1"}'}]},
+                    {"type": "computer_call", "call_id": "repeat", "actions": [{"type": "click", "x": 3, "y": 2}]}]},
+            ]
+            status, report_path = run(Config(), driver, "继续", "文档", url=url, resume=current)
+            self.assertEqual(status, "blocked")
+            self.assertIn("未重复执行", report_path.read_text(encoding="utf-8"))
+            self.assertEqual([action["type"] for action in actions], ["scroll"])
+            approve.assert_not_called()
+            client.reset_mock()
+            status, report_path = run(Config(), driver, "继续", "文档", url=url,
+                                      resume=replace(current, client_digest="f" * 64))
+            self.assertEqual(status, "blocked")
+            client.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "不匹配"):
+                run(Config(), driver, "继续", "文档", url=url.replace("229132", "229133"), resume=current)
+
+    def test_resume_rejects_input_before_visual_confirmation(self):
+        url = "https://labondemand.com/LabProfile/229132"
+        driver = SimpleNamespace(maximize=lambda window: None, focus=lambda window: None,
+                                 capture=lambda window: self.screen, action=lambda *args: self.fail("unexpected input"))
+        checkpoint = ResumeCheckpoint("20261229T150140845798Z", None, None, None, {
+            "current_step": "part-2", "current_page": None, "completed_steps": [], "current_step_landmark": {}})
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.FoundryClient") as client, \
+             patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.edge.EdgeSession"), patch("lab_runner.runner.approve", return_value=True), \
+             patch("lab_runner.runner.client_window", return_value=self.window), \
+             patch("lab_runner.runner.launch", return_value="https://labclient.labondemand.com/LabClient/test"):
+            client.return_value.request.return_value = {"output": [
+                {"type": "computer_call", "call_id": "unsafe", "actions": [{"type": "click", "x": 3, "y": 2}]}]}
+            status, path = run(Config(), driver, "继续", "文档", url=url, resume=checkpoint)
+            self.assertEqual(status, "blocked")
+            self.assertIn("禁止点击", path.read_text(encoding="utf-8"))
+
+    def test_cli_prints_copyable_recovery_command_after_failure(self):
+        url = "https://labondemand.com/LabProfile/229132"
+        run_id = "20261229T150140845798Z"
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.cli.WindowsDriver"), \
+             patch("lab_runner.cli.experiments", return_value={}), patch("lab_runner.cli.run") as run_mock:
+            run_dir = Path(temp) / run_id
+            run_dir.mkdir()
+            journal = RunJournal(run_dir)
+            journal.update_state(schema_version=2, profile_id="229132", task_digest="a" * 64,
+                                 client_digest="b" * 64, current_step_id="part-2", run_status="failed")
+            path = run_dir / "report.json"
+            path.write_text('{"output":"error"}', encoding="utf-8")
+            run_mock.return_value = "failed", path
+            for query, expected in [("", f"lab run '{url}' --save-screenshots --resume {run_id}"),
+                                    ("?token=secret", f"--resume {run_id}（含敏感参数的链接不回显）")]:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(main(["run", url + query, "--save-screenshots"]), 1)
+                self.assertIn(expected, err.getvalue())
+                self.assertNotIn("token=secret", err.getvalue())
+
     def test_readable_report_keeps_local_times_and_hides_raw_action_details(self):
         from lab_runner.runner import report
 
@@ -2135,6 +2284,115 @@ class ProtocolTests(unittest.TestCase):
             self.assertNotIn("screenshot", last)
             self.assertFalse(list(path.parent.glob("*.png")))
 
+    def test_navigation_ack_timeout_observes_redirect_without_repeating_navigation(self):
+        from lab_runner.edge import EdgeCommandTimeout
+        from lab_runner.launch import launch
+
+        profile = "https://labondemand.com/LabProfile/228892"
+        button = {"label": "Launch", "x": 4, "y": 4}
+        tab = {"id": "source", "url": profile}
+        events = []
+        with patch("lab_runner.edge.EdgeSession") as factory, patch("lab_runner.launch.click") as click, \
+             patch("lab_runner.launch.wait_client", return_value="client") as wait:
+            edge = factory.return_value
+            edge.tab_id = "source"
+            edge.command.side_effect = [EdgeCommandTimeout("Page.navigate"), {}]
+            edge.tabs.side_effect = [
+                [{"id": "source", "url": "about:blank"}], [tab],
+            ]
+            edge.evaluate.return_value = {"url": profile, "title": "", "first": "", "controls": [button]}
+            with patch("lab_runner.launch.time.sleep"):
+                self.assertEqual(launch(edge, profile, lambda _: None, events.append), "client")
+            self.assertEqual([call.args[0] for call in edge.command.call_args_list],
+                             ["Page.navigate", "Page.bringToFront"])
+            click.assert_called_once_with(edge, button)
+            wait.assert_called_once()
+            self.assertIn("navigation_ack_timeout", [event["event"] for event in events])
+
+    def test_navigation_ack_timeout_still_stops_when_startup_deadline_expires(self):
+        from lab_runner.edge import EdgeCommandTimeout
+        from lab_runner.launch import LaunchBlocked, launch
+
+        events = []
+        with patch("lab_runner.edge.EdgeSession") as factory, patch("lab_runner.launch.time") as clock:
+            edge = factory.return_value
+            edge.command.side_effect = EdgeCommandTimeout("Page.navigate")
+            edge.tabs.return_value = [{"id": "source", "url": "about:blank"}]
+            clock.monotonic.side_effect = [0, 0, 91]
+            with self.assertRaisesRegex(LaunchBlocked, "Launch 超时"):
+                launch(edge, "https://labondemand.com/LabProfile/228892", lambda _: None, events.append)
+            edge.command.assert_called_once()
+            self.assertEqual([event["event"] for event in events],
+                             ["navigation_ack_timeout", "startup_observation"])
+
+    def test_navigation_explicit_errors_are_not_treated_as_ack_timeout(self):
+        from lab_runner.launch import launch
+
+        with patch("lab_runner.edge.EdgeSession") as factory:
+            edge = factory.return_value
+            edge.command.side_effect = RuntimeError("Edge 命令失败：Page.navigate")
+            with self.assertRaisesRegex(RuntimeError, "命令失败"):
+                launch(edge, "https://labondemand.com/LabProfile/228892", lambda _: None, lambda _: None)
+            edge.tabs.assert_not_called()
+
+    def test_edge_command_ignores_late_navigation_reply(self):
+        from lab_runner.edge import EdgeCommandTimeout, EdgeSession
+
+        edge = EdgeSession()
+        replies = iter([json.dumps({"id": 1, "result": {}}),
+                        json.dumps({"id": 2, "result": {"value": "current"}})])
+        edge.websocket = SimpleNamespace(WebSocketException=OSError, WebSocketTimeoutException=TimeoutError)
+        edge.socket = SimpleNamespace(send=lambda _: None, recv=lambda: next(replies))
+        with patch("lab_runner.edge.time.monotonic", side_effect=[0, 0, 16]):
+            with self.assertRaises(EdgeCommandTimeout):
+                edge.command("Page.navigate", url="https://labondemand.com")
+        self.assertEqual(edge.command("Runtime.evaluate", expression="document.title"), {"value": "current"})
+
+    def test_edge_timeout_diagnostics_redact_addresses_and_protocol_payloads(self):
+        from lab_runner.edge import EdgeCommandTimeout, EdgeSession
+        from lab_runner.report_view import event_details
+
+        edge = EdgeSession()
+        entries = []
+        edge.diagnostic = entries.append
+        edge.tab_id = "private-tab"
+        edge.websocket = SimpleNamespace(WebSocketException=OSError, WebSocketTimeoutException=TimeoutError)
+        edge.socket = SimpleNamespace(send=lambda _: None, recv=lambda: json.dumps({
+            "id": 99, "result": {"value": "private-content"}}))
+        pages = [
+            {"id": "private-tab", "url": "about:blank", "title": "private-title"},
+            {"id": "other", "url": "https://private-user:private-password@labondemand.com/LabProfile/private-id?token=private-token"},
+        ]
+        with patch.object(edge, "tabs", return_value=pages), \
+             patch("lab_runner.edge.time.monotonic", side_effect=[0, 0, 1, 16, 16]):
+            with self.assertRaises(EdgeCommandTimeout):
+                edge.command("Runtime.evaluate", expression="private-expression")
+        entry = entries[0]
+        self.assertEqual(entry["outcome"], "timeout")
+        self.assertEqual(entry["messages_received"], 1)
+        self.assertEqual(entry["unmatched_replies"], 1)
+        self.assertEqual(entry["tabs"], [
+            {"attached": True, "kind": "blank"},
+            {"attached": False, "kind": "web", "host": "labondemand.com", "route": "labprofile"},
+        ])
+        self.assertNotIn("private", json.dumps(entries))
+        self.assertIn("当前连接页：blank", "；".join(event_details(entry)))
+
+    def test_edge_diagnostic_probe_failure_preserves_original_command_timeout(self):
+        from lab_runner.edge import EdgeCommandTimeout, EdgeSession
+
+        edge = EdgeSession()
+        entries = []
+        edge.diagnostic = entries.append
+        edge.websocket = SimpleNamespace(WebSocketException=OSError, WebSocketTimeoutException=TimeoutError)
+        edge.socket = SimpleNamespace(send=lambda _: None)
+        with patch.object(edge, "tabs", side_effect=OSError("private-address")), \
+             patch("lab_runner.edge.time.monotonic", side_effect=[0, 0, 16, 16]):
+            with self.assertRaisesRegex(EdgeCommandTimeout, "Page.navigate"):
+                edge.command("Page.navigate", url="https://labondemand.com")
+        self.assertEqual(entries[0]["tab_probe_error"], "OSError")
+        self.assertNotIn("private", json.dumps(entries))
+
     def test_profile_launch_takes_priority_over_open_microsoft_tab(self):
         from lab_runner.launch import launch
 
@@ -2151,6 +2409,130 @@ class ProtocolTests(unittest.TestCase):
         self.assertIn({"step": 0, "event": "startup_observation", "page_type": "lab_profile",
                        "launch_found": True, "hostnames": ["labondemand.com", "login.microsoftonline.com"],
                        "browser_error_page": False}, events)
+
+    def test_client_can_finish_loading_after_discovery_timeout(self):
+        from lab_runner.launch import wait_client
+
+        url = "https://labclient.labondemand.com/LabClient/test?token=private"
+        elapsed = 0
+        intervals = []
+
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        edge = SimpleNamespace(tab_id="source", tabs=lambda: [{"id": "source", "url": url}]
+                               if elapsed >= 110 else [],
+                               evaluate=lambda _: {"url": url, "title": "", "first": "", "ready": elapsed >= 270})
+        with patch("lab_runner.launch.time") as clock:
+            clock.monotonic.side_effect = lambda: elapsed
+            clock.sleep.side_effect = sleep
+            self.assertEqual(wait_client(edge, "source", {"source"}, observe=lambda *_, client:
+                                         intervals.append((client["state"], client["timeout_seconds"]))), url)
+        self.assertEqual(intervals[0], ("no_candidate", 120))
+        self.assertIn(("loading", 300), intervals)
+        self.assertEqual(intervals[-1], ("ready", 300))
+
+    def test_client_discovery_timeout_reports_tab_origin_and_path_match_without_urls(self):
+        from lab_runner.launch import launch
+
+        url = "https://labondemand.com/LabProfile/228892"
+        button = {"label": "Launch", "x": 4, "y": 4}
+        source = {"id": "source", "url": url}
+        existing = {"id": "existing", "url": "https://labclient.labondemand.com/LabClient/private"}
+        intermediate = {"id": "new", "url": "https://labclient.labondemand.com/private?token=secret"}
+        with tempfile.TemporaryDirectory() as temp, patch("lab_runner.runner.Path", side_effect=lambda name: Path(temp) / name), \
+             patch("lab_runner.edge.EdgeSession") as factory, patch("lab_runner.runner.launch", wraps=launch), \
+             patch("lab_runner.launch.click") as click, patch("lab_runner.launch.time") as clock:
+            clock.monotonic.side_effect = [0, 0, 1, 1, 121]
+            edge = factory.return_value
+            edge.tab_id = "source"
+            edge.tabs.side_effect = [[source, existing], [source, existing, intermediate]]
+            edge.evaluate.return_value = {"url": url, "controls": [button], "title": "", "first": ""}
+            status, path = run(Config(), object(), "继续", "文档", url=url)
+            self.assertEqual(status, "blocked")
+            click.assert_called_once_with(edge, button)
+            edge.attach.assert_called_once_with("new")
+            self.assertEqual(edge.command.call_args_list[-1].args, ("Page.bringToFront",))
+            self.assertEqual(edge.evaluate.call_count, 2)
+            report = path.read_text(encoding="utf-8")
+            data = json.loads(report)
+            self.assertIn("launch_tab_foregrounded", [entry["event"] for entry in data["steps"]])
+            self.assertIn("120 秒内未识别", data["output"])
+            self.assertEqual(data["startup"]["client"], {"state": "no_candidate", "timeout_seconds": 120, "tabs": [
+                {"host": "labclient.labondemand.com", "origin": "existing", "matches_client_path": True, "matches_setup_path": False},
+                {"host": "labclient.labondemand.com", "origin": "new", "matches_client_path": False, "matches_setup_path": False},
+                {"host": "labondemand.com", "origin": "source", "matches_client_path": False, "matches_setup_path": False},
+            ]})
+            self.assertNotIn("private", report)
+            self.assertNotIn("secret", report)
+            for rendered in (path.with_suffix(".html"), path.parent / "run.log"):
+                self.assertIn("新页 labclient.labondemand.com：非客户端路径", rendered.read_text(encoding="utf-8"))
+
+    def test_launch_waits_for_build_then_checks_client_readiness(self):
+        from lab_runner.launch import wait_client
+
+        setup = "https://labclient.labondemand.com/setup/private?token=secret"
+        client = "https://labclient.labondemand.com/LabClient/private"
+        edge = SimpleNamespace(tab_id="source", attach=lambda _: None, command=lambda _: None)
+        observations = []
+        frames = iter([(1, setup), (500, setup), (501, None), (1000, client), (1200, client)])
+        elapsed = 0
+
+        def tabs():
+            nonlocal elapsed
+            elapsed, url = next(frames)
+            return [{"id": "source", "url": url}] if url else []
+
+        edge.tabs = tabs
+        with patch("lab_runner.launch.time") as clock, patch("lab_runner.launch.state_for") as state:
+            clock.monotonic.side_effect = lambda: elapsed
+            state.side_effect = [{"url": client, "title": "", "first": "", "ready": False},
+                                 {"url": client, "title": "", "first": "", "ready": True}]
+            self.assertEqual(wait_client(edge, "source", {"source"}, observe=lambda *_, client:
+                                         observations.append(client)), client)
+        self.assertEqual([o["state"] for o in observations],
+                         ["building", "building", "build_page_missing", "loading", "ready"])
+        self.assertEqual([call.args[1]["url"] for call in state.call_args_list], [client, client])
+        self.assertNotIn("secret", json.dumps(observations))
+        self.assertNotIn("private", json.dumps(observations))
+
+    def test_launch_build_deadline_is_not_reset_when_setup_reappears(self):
+        from lab_runner.launch import LaunchBlocked, wait_client
+
+        setup = {"id": "source", "url": "https://labclient.labondemand.com/setup/id"}
+        edge = SimpleNamespace(tab_id="source", tabs=lambda: next(pages))
+        pages = iter([[setup], [], [setup]])
+        with patch("lab_runner.launch.time") as clock:
+            clock.monotonic.side_effect = [0, 1, 1, 60, 61, 201]
+            with self.assertRaisesRegex(LaunchBlocked, "构建页，但在 200 秒内未进入实验客户端"):
+                wait_client(edge, "source", {"source"}, build_timeout=200)
+
+    def test_launch_does_not_foreground_an_arbitrary_tab_when_multiple_open(self):
+        from lab_runner.launch import LaunchBlocked, wait_client
+
+        edge = SimpleNamespace(tabs=lambda: [{"id": "one", "url": "about:blank"},
+                                             {"id": "two", "url": "about:blank"}], tab_id="source")
+        with patch("lab_runner.launch.time") as clock, \
+             patch.object(edge, "attach", create=True) as attach, patch.object(edge, "command", create=True) as command:
+            clock.monotonic.side_effect = [0, 1, 120]
+            with self.assertRaisesRegex(LaunchBlocked, "未识别到本次实验客户端"):
+                wait_client(edge, "source", {"source"})
+            attach.assert_not_called()
+            command.assert_not_called()
+
+    def test_client_readiness_timeout_keeps_its_original_deadline(self):
+        from lab_runner.launch import LaunchBlocked, wait_client
+
+        url = "https://labclient.labondemand.com/LabClient/test"
+        tab = {"id": "source", "url": url}
+        edge = SimpleNamespace(tab_id="source", tabs=lambda: next(pages),
+                               evaluate=lambda _: {"url": url, "title": "", "first": "", "ready": False})
+        pages = iter([[tab], [], [tab]])
+        with patch("lab_runner.launch.time") as clock:
+            clock.monotonic.side_effect = [0, 1, 1, 2, 3, 301]
+            with self.assertRaisesRegex(LaunchBlocked, "300 秒内未确认就绪"):
+                wait_client(edge, "source", {"source"})
 
     def test_startup_timeout_report_records_diagnostics_and_log(self):
         from lab_runner.launch import launch

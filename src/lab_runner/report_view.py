@@ -5,9 +5,12 @@ from html import escape
 
 STATUS = {"passed": "通过", "failed": "失败", "blocked": "受阻", "cancelled": "已取消"}
 EVENT = {
+    "edge_command_diagnostic": "Edge 命令故障诊断",
+    "navigation_ack_timeout": "导航回执超时，继续观察页面（未重复导航）",
     "run_started": "开始运行", "run_finished": "运行结束", "startup_observation": "检查启动页面",
-    "foundry_request": "Foundry 请求",
+    "foundry_request": "Foundry 请求", "foundry_request_retry": "计划重试 Foundry 请求",
     "launch_attempt": "准备启动实验", "launch_clicked": "已点击 Launch", "lab_client_ready": "实验客户端已就绪",
+    "launch_tab_foregrounded": "已切换到 Launch 后打开的新标签页",
     "entra_login_clicked": "已点击 Entra 登录", "entra_account_selected": "已选择登录账号",
     "entra_account_denied": "登录账号被拒绝", "entra_picker_waiting_for_account": "等待可选账号",
     "entra_picker_unavailable": "账号选择器不可用", "entra_picker_duplicate_account": "发现重复账号",
@@ -55,6 +58,16 @@ def action_name(entry):
 
 def event_details(entry):
     detail = []
+    if entry.get("event") == "edge_command_diagnostic":
+        detail.append(f'{entry["method"]}：{entry["outcome"]}，耗时 {entry["elapsed_seconds"]:g} 秒')
+        detail.append(f'收到消息 {entry["messages_received"]}，接收超时 {entry["socket_timeouts"]}，'
+                      f'非当前命令回执 {entry["unmatched_replies"]}')
+        for tab in entry.get("tabs", []):
+            target = "当前连接页" if tab["attached"] else "其他页"
+            detail.append(f'{target}：{tab["kind"]}' + (
+                f' {tab["host"]}（{tab["route"]}）' if tab["kind"] == "web" else ""))
+        if entry.get("tab_probe_error"):
+            detail.append(f'标签页列表读取失败：{entry["tab_probe_error"]}')
     if entry.get("event") == "foundry_request":
         phase = entry.get("phase")
         detail.append({"new_session": "新会话", "continuation": "续接", "checkpoint": "进度摘要"}.get(phase, phase))
@@ -86,6 +99,17 @@ def event_details(entry):
         detail.append("发现 Launch" if entry["launch_found"] else "未发现 Launch")
     if entry.get("browser_error_page"):
         detail.append("检测到浏览器错误页")
+    if client := entry.get("client"):
+        phase = {"no_candidate": "尚未识别到客户端页面", "ambiguous": "发现多个客户端候选页",
+                 "unconfirmed": "候选页的实时地址尚未确认", "loading": "客户端页面尚未就绪",
+                 "denied": "客户端拒绝访问", "ready": "客户端页面已就绪",
+                 "building": "实验正在构建，等待进入客户端", "build_page_missing": "等待构建页或客户端重新出现"}
+        detail.append(f'{phase[client["state"]]}（{client["timeout_seconds"]:g} 秒时限）')
+        origins = {"source": "原页", "new": "新页", "existing": "已有页"}
+        for tab in client["tabs"]:
+            path = "匹配客户端路径" if tab["matches_client_path"] else (
+                "匹配构建页路径" if tab.get("matches_setup_path") else "非客户端路径")
+            detail.append(f'{origins[tab["origin"]]} {tab["host"]}：{path}')
     if entry.get("last_reason"):
         reason = entry["last_reason"]
         detail.append(EVENT.get(reason, reason))
