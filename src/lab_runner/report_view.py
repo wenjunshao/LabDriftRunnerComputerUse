@@ -165,7 +165,8 @@ def render_log(data):
     for entry in entries:
         if entry.get("event") in {"run_started", "run_finished", "action_started", "action_executed", "foundry_request"}:
             continue
-        step = f'轮次 {entry["step"]}  |  ' if "step" in entry else ""
+        turn = entry.get("turn", entry.get("step"))
+        step = f"轮次 {turn}  |  " if turn is not None else ""
         detail = "；".join(filter(None, [event_name(entry), action_name(entry), *event_details(entry)]))
         lines.append(f'  {local_time(entry.get("timestamp") or entry.get("at"))}  |  {step}{detail or "—"}')
     lines.extend(["", "结果说明及截图：report.html",
@@ -186,9 +187,9 @@ def render_report(data):
         name = " / ".join(filter(None, (event_name(step), action_name(step)))) or "—"
         detail = [*event_details(step), *(step[key] for key in ("error", "note", "evidence") if step.get(key))]
         stamp = local_time(step.get("timestamp") or step.get("at"))
-        row = (f'<tr><td>{text(stamp)}</td><td>{text(step.get("step", "—"))}</td>'
+        row = (f'<tr><td>{text(stamp)}</td><td>{text(step.get("turn", step.get("step", "—")))}</td>'
                f'<td>{text(name)}</td><td>{text("；".join(detail))}</td>'
-               f'<td>{image(step["screenshot"]) if "screenshot" in step else "—"}</td></tr>')
+               f'<td>{image(step["screenshot"]) if step.get("screenshot") else "—"}</td></tr>')
         rows.append(row)
         if step.get("event") not in {"action_started", "action_executed", "foundry_request"}:
             key_rows.append(row)
