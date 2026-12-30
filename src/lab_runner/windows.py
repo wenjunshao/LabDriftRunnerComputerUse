@@ -1,4 +1,5 @@
 import ctypes
+import math
 import os
 import struct
 import time
@@ -6,6 +7,8 @@ import zlib
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
+
+from .runtime import MAX_WAIT_SECONDS
 
 
 class FocusLost(RuntimeError):
@@ -25,25 +28,9 @@ class Window:
 class Screen:
     width: int
     height: int
-    pixels: bytes
     png: bytes
     window: Window
     safe_top: int = 0
-
-    def marker(self, color: tuple[int, int, int]) -> tuple[int, int] | None:
-        red, green, blue = color
-        pixels = self.pixels
-        stride = ((self.width * 3 + 3) // 4) * 4
-        hits = []
-        for y in range(0, self.height, 3):
-            for x in range(0, self.width, 3):
-                offset = y * stride + x * 3
-                if pixels[offset:offset + 3] == bytes((blue, green, red)):
-                    hits.append((x, y))
-        if len(hits) < 20:
-            return None
-        return (sum(x for x, _ in hits) // len(hits), sum(y for _, y in hits) // len(hits))
-
 
 class WindowsDriver:
     browsers = {"msedge.exe", "chrome.exe", "firefox.exe", "brave.exe", "chromium.exe"}
@@ -226,7 +213,7 @@ class WindowsDriver:
             safe_top = min(max(0, self.redact_top), height)
             if safe_top:
                 pixels = bytes(stride * safe_top) + pixels[stride * safe_top:]
-            return Screen(width, height, pixels, png(width, height, stride, pixels), window, safe_top)
+            return Screen(width, height, png(width, height, stride, pixels), window, safe_top)
         finally:
             self.gdi.SelectObject(memory, old)
             self.gdi.DeleteObject(bitmap)
@@ -236,7 +223,11 @@ class WindowsDriver:
     def action(self, window: Window, action: dict, screen: Screen):
         kind = action.get("type")
         if kind == "wait":
-            time.sleep(min(float(action.get("duration", 1)), 20))
+            duration = action.get("duration", 1)
+            if (isinstance(duration, bool) or not isinstance(duration, (int, float))
+                    or not math.isfinite(duration) or duration <= 0):
+                raise ValueError("等待时间必须是有限正数")
+            time.sleep(min(float(duration), MAX_WAIT_SECONDS))
             return
         if kind == "screenshot":
             return
@@ -308,11 +299,22 @@ class WindowsDriver:
     def type_text(self, text: str):
         if not isinstance(text, str):
             raise ValueError("输入动作必须包含文本")
-        encoded = text.encode("utf-16-le", errors="surrogatepass")
-        for offset in range(0, len(encoded), 2):
-            unit = int.from_bytes(encoded[offset:offset + 2], "little")
-            for flags in (4, 6):
-                self.send_key(0, unit, flags)
+        for character in text:
+            if character.isascii() and (character.isprintable() or character in "\n\t"):
+                key = {"\n": "ENTER", "\t": "TAB"}.get(character, character)
+                codes = key_codes([key])
+                if character.isupper():
+                    codes.insert(0, (16, 0, 0))
+                for code, scan, flags in codes:
+                    self.send_key(code, scan, flags)
+                for code, scan, flags in reversed(codes):
+                    self.send_key(code, scan, flags | 2)
+            else:
+                encoded = character.encode("utf-16-le", errors="surrogatepass")
+                for offset in range(0, len(encoded), 2):
+                    unit = int.from_bytes(encoded[offset:offset + 2], "little")
+                    for flags in (4, 6):
+                        self.send_key(0, unit, flags)
 
     def send_key(self, code: int, scan: int, flags: int):
         event = INPUT()
